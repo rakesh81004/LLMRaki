@@ -113,7 +113,10 @@ export const PROVIDER_LABELS: Record<Provider, string> = {
   gemini: 'Gemini',
   groq: 'Groq',
   mistral: 'Mistral',
-  ollama: 'Ollama'
+  ollama: 'Ollama',
+  minimax: 'MiniMax',
+  qwen: 'Qwen',
+  nvidia: 'NVIDIA NIM'
 }
 
 export function modelFor(settings: Settings, provider: Provider): string {
@@ -128,7 +131,29 @@ export function modelFor(settings: Settings, provider: Provider): string {
       return settings.mistralModel
     case 'ollama':
       return settings.ollamaModel
+    case 'minimax':
+      return settings.minimaxModel
+    case 'qwen':
+      return settings.qwenModel
+    case 'nvidia':
+      return settings.nvidiaModel
   }
+}
+
+const MODEL_KEY: Record<Provider, 'openaiModel' | 'geminiModel' | 'groqModel' | 'mistralModel' | 'ollamaModel' | 'minimaxModel' | 'qwenModel' | 'nvidiaModel'> = {
+  openai: 'openaiModel',
+  gemini: 'geminiModel',
+  groq: 'groqModel',
+  mistral: 'mistralModel',
+  ollama: 'ollamaModel',
+  minimax: 'minimaxModel',
+  qwen: 'qwenModel',
+  nvidia: 'nvidiaModel'
+}
+
+// The same settings, set to use the given provider and model.
+export function withProviderModel(settings: Settings, provider: Provider, model: string): Settings {
+  return { ...settings, provider, [MODEL_KEY[provider]]: model }
 }
 
 export function activeModel(settings: Settings): string {

@@ -1,4 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
+import type { EffortPreference, ModelExecutionTrace } from '../../shared/modelCatalog'
+
+export interface ChatOptions {
+  effort?: EffortPreference
+}
+
+export type AppProvider = 'openai' | 'ollama' | 'gemini' | 'minimax' | 'qwen' | 'nvidia'
 
 export interface FileEntry {
   name: string
@@ -225,10 +232,16 @@ const api = {
     revealApiKey: (): Promise<string | null> => ipcRenderer.invoke('settings:revealApiKey'),
     getModel: (): Promise<string> => ipcRenderer.invoke('settings:getModel'),
     setModel: (model: string): Promise<void> => ipcRenderer.invoke('settings:setModel', model),
-    getProvider: (): Promise<'openai' | 'ollama' | 'gemini'> =>
-      ipcRenderer.invoke('settings:getProvider'),
-    setProvider: (provider: 'openai' | 'ollama' | 'gemini'): Promise<void> =>
-      ipcRenderer.invoke('settings:setProvider', provider),
+    getProvider: (): Promise<AppProvider> => ipcRenderer.invoke('settings:getProvider'),
+    setProvider: (provider: AppProvider): Promise<void> => ipcRenderer.invoke('settings:setProvider', provider),
+    getCompatConfig: (provider: 'minimax' | 'qwen' | 'nvidia'): Promise<{ hasKey: boolean; model: string; baseUrl: string }> =>
+      ipcRenderer.invoke('settings:getCompatConfig', provider),
+    setCompatConfig: (
+      provider: 'minimax' | 'qwen' | 'nvidia',
+      patch: { key?: string | null; model?: string; baseUrl?: string }
+    ): Promise<void> => ipcRenderer.invoke('settings:setCompatConfig', provider, patch),
+    revealCompatKey: (provider: 'minimax' | 'qwen' | 'nvidia'): Promise<string | null> =>
+      ipcRenderer.invoke('settings:revealCompatKey', provider),
     getOllamaModel: (): Promise<string> => ipcRenderer.invoke('settings:getOllamaModel'),
     setOllamaModel: (model: string): Promise<void> =>
       ipcRenderer.invoke('settings:setOllamaModel', model),
@@ -237,6 +250,8 @@ const api = {
     clearGeminiKey: (): Promise<void> => ipcRenderer.invoke('settings:clearGeminiKey'),
     revealGeminiKey: (): Promise<string | null> => ipcRenderer.invoke('settings:revealGeminiKey'),
     getGeminiModel: (): Promise<string> => ipcRenderer.invoke('settings:getGeminiModel'),
+    getEffort: (): Promise<EffortPreference> => ipcRenderer.invoke('settings:getEffort'),
+    setEffort: (effort: EffortPreference): Promise<void> => ipcRenderer.invoke('settings:setEffort', effort),
     setGeminiModel: (model: string): Promise<void> =>
       ipcRenderer.invoke('settings:setGeminiModel', model),
     getRecentFolders: (): Promise<RecentFolder[]> => ipcRenderer.invoke('settings:getRecentFolders'),
@@ -245,8 +260,15 @@ const api = {
     clearRecentFolders: (): Promise<void> => ipcRenderer.invoke('settings:clearRecentFolders')
   },
   ai: {
-    sendMessage: (requestId: string, messages: ChatMessage[]): Promise<void> =>
-      ipcRenderer.invoke('ai:sendMessage', requestId, messages),
+    sendMessage: (requestId: string, messages: ChatMessage[], options?: ChatOptions): Promise<void> =>
+      ipcRenderer.invoke('ai:sendMessage', requestId, messages, options),
+    // Which model and effort setting were used — sent once, just after done/error.
+    onTrace: (requestId: string, cb: (trace: ModelExecutionTrace) => void) => {
+      const channel = `ai:trace:${requestId}`
+      const listener = (_e: Electron.IpcRendererEvent, trace: ModelExecutionTrace) => cb(trace)
+      ipcRenderer.on(channel, listener)
+      return () => ipcRenderer.removeListener(channel, listener)
+    },
     cancel: (requestId: string): Promise<void> => ipcRenderer.invoke('ai:cancel', requestId),
     onChunk: (requestId: string, cb: (chunk: string) => void) => {
       const channel = `ai:chunk:${requestId}`
@@ -370,18 +392,34 @@ const api = {
     }
   },
   ollama: {
-    sendMessage: (requestId: string, model: string, messages: ChatMessage[]): Promise<void> =>
-      ipcRenderer.invoke('ollama:sendMessage', requestId, model, messages),
+    sendMessage: (requestId: string, model: string, messages: ChatMessage[], options?: ChatOptions): Promise<void> =>
+      ipcRenderer.invoke('ollama:sendMessage', requestId, model, messages, options),
     cancel: (requestId: string): Promise<void> => ipcRenderer.invoke('ollama:cancel', requestId),
     listModels: (): Promise<string[]> => ipcRenderer.invoke('ollama:listModels')
+  },
+  // MiniMax, a self-hosted Qwen server, and OpenAI with a project open (the coding agent).
+  compat: {
+    sendMessage: (
+      requestId: string,
+      provider: 'minimax' | 'qwen' | 'nvidia' | 'openai',
+      messages: ChatMessage[],
+      rootFolder?: string | null,
+      mode?: AgentMode,
+      options?: ChatOptions
+    ): Promise<void> => ipcRenderer.invoke('compat:sendMessage', requestId, provider, messages, rootFolder, mode, options),
+    cancel: (requestId: string): Promise<void> => ipcRenderer.invoke('compat:cancel', requestId),
+    listQwenModels: (): Promise<{ ok: boolean; models: string[]; error?: string }> => ipcRenderer.invoke('compat:listQwenModels'),
+    checkMinimax: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('compat:checkMinimax'),
+    checkNvidia: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('compat:checkNvidia')
   },
   gemini: {
     sendMessage: (
       requestId: string,
       messages: ChatMessage[],
       rootFolder?: string | null,
-      mode?: AgentMode
-    ): Promise<void> => ipcRenderer.invoke('gemini:sendMessage', requestId, messages, rootFolder, mode),
+      mode?: AgentMode,
+      options?: ChatOptions
+    ): Promise<void> => ipcRenderer.invoke('gemini:sendMessage', requestId, messages, rootFolder, mode, options),
     cancel: (requestId: string): Promise<void> => ipcRenderer.invoke('gemini:cancel', requestId),
     listModels: (): Promise<GeminiModelInfo[]> => ipcRenderer.invoke('gemini:listModels'),
     checkAvailability: (models: string[]): Promise<GeminiAvailability[]> =>

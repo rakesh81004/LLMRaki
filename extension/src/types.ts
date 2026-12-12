@@ -1,4 +1,14 @@
-export type Provider = 'openai' | 'gemini' | 'groq' | 'mistral' | 'ollama'
+import type { EffortPreference, FixedEffort, ModelExecutionTrace } from '../../shared/modelCatalog'
+
+export type Provider = 'openai' | 'gemini' | 'groq' | 'mistral' | 'ollama' | 'minimax' | 'qwen' | 'nvidia'
+
+// Model and effort choice for a chat. 'auto' mode lets LLMRaki pick the model for each message.
+export interface AiPrefs {
+  mode: 'manual' | 'auto'
+  provider?: Provider
+  model?: string
+  effort: EffortPreference
+}
 
 // Ask: chat only. Edit: fills fields directly, asks before every click. Auto: fills and clicks
 // on its own, asking only before clicks that submit, send, pay or delete.
@@ -20,6 +30,22 @@ export interface Settings {
   mistralKey: string
   mistralModel: string
   ollamaModel: string
+  minimaxKey: string
+  minimaxModel: string
+  // Qwen runs on the user's own OpenAI-compatible server (vLLM, SGLang…): its address, an optional key, and the model ID it serves.
+  qwenBaseUrl: string
+  qwenKey: string
+  qwenModel: string
+  // NVIDIA NIM's free developer API: open-weights models such as Kimi K3.1 Pro.
+  nvidiaKey: string
+  nvidiaModel: string
+  // Which one-time switch of the main model has been applied (so a later choice in Settings sticks).
+  mainModelSwitch?: string
+  // Defaults for new chats: pick the model per message ('auto') or use the chosen one, and the effort level.
+  modelMode: 'manual' | 'auto'
+  effort: EffortPreference
+  // Set only on the copy of the settings used for one request: the effort level resolved for it.
+  runEffort?: FixedEffort
   // When the main provider is at its limit, carry on with the other free providers that have a key.
   fallback: boolean
   // Alerts when LLMRaki needs an Allow/Deny, finishes, or stops on an error.
@@ -54,7 +80,7 @@ export interface Settings {
 // Groq and Mistral have free tiers too, so they serve as automatic backups once their keys are added.
 export const DEFAULT_SETTINGS: Settings = {
   mode: 'ask',
-  provider: 'gemini',
+  provider: 'nvidia',
   openaiKey: '',
   openaiModel: 'gpt-4o-mini',
   geminiKey: '',
@@ -64,6 +90,15 @@ export const DEFAULT_SETTINGS: Settings = {
   mistralKey: '',
   mistralModel: 'mistral-small-latest',
   ollamaModel: 'llama3.2',
+  minimaxKey: '',
+  minimaxModel: 'MiniMax-M3.1-Flash',
+  qwenBaseUrl: 'http://localhost:8000/v1',
+  qwenKey: '',
+  qwenModel: 'Qwen/Qwen3.8-27B',
+  nvidiaKey: '',
+  nvidiaModel: 'moonshotai/kimi-k3.1-pro',
+  modelMode: 'manual',
+  effort: 'medium',
   fallback: true,
   sound: true,
   notifications: true,
@@ -124,6 +159,8 @@ export interface ChatMessage {
   error?: boolean
   // Shown under the reply, e.g. which model answered after a rate limit.
   note?: string
+  // Which model and effort setting were asked for, and which actually answered.
+  trace?: ModelExecutionTrace
 }
 
 export interface Conversation {
@@ -139,4 +176,6 @@ export interface Conversation {
   // A permanent chat: kept at the top, never pushed out of history, and everything the user shares
   // in it (messages, files, answers) is sent along with every request in it.
   pinned?: boolean
+  // This chat's own model and effort choice; new chats start from the defaults in Settings.
+  ai?: AiPrefs
 }

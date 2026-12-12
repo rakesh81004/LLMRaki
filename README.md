@@ -9,6 +9,39 @@ A desktop code editor with a built-in AI chat assistant, built with Electron + R
 - AI chat panel powered by the OpenAI Chat Completions API (streaming), with an option to include the currently open file as context
 - Settings panel to store your OpenAI API key (encrypted at rest via Electron's `safeStorage`, using your OS keychain) and pick a model
 
+## Model and effort
+
+Both the desktop app and the extension have a **model** menu and an **effort** menu next to the message box.
+
+- **Effort**: Auto, Low, Medium (default), High or Max. These are LLMRaki's own levels. Each one is sent as the model's own setting only when the provider documents a value for that exact model. That's `thinkingLevel` for Gemini 3 and later, `reasoning_effort` for OpenAI, Groq and Mistral, and `think` for Ollama, which reports what each model accepts. Max means the model's highest documented level. When a model has no such setting, or the ID is an alias like `mistral-small-latest`, nothing is sent and the panel says *"Native effort control not available"*. Each option in the menu shows the exact value it will send. **Auto** picks a level per message from how complex the message looks.
+- **Model**: lists only providers you've added a key for (plus Ollama). In the extension, **Auto model** keeps your default model unless it can't handle the message (for example, images on a text-only model), then uses the next configured model that can. It never ranks models by quality: there's no measured evaluation data for that yet. A choice made in the chat applies to that chat and becomes the default for new chats; older chats keep their own.
+- **Every reply has a details line** showing the model you asked for, the model that answered, the effort requested, and the exact parameter that was sent (or why none was). It also shows whether a backup provider answered and why, token counts when the provider reports them, and how long the reply took. The model's hidden reasoning is never stored.
+- If a provider rejects the effort setting, the reply stops with an error that says so. It doesn't move on to another provider, so the failure isn't hidden.
+- Model details (the ⓘ button in the extension) show the exact model ID, what's been verified and when, and a link to the provider's documentation. Capabilities that haven't been verified are shown as *Not verified*. Pricing is never estimated.
+
+**Effort levels map by name only.** Low, Medium, High, Extra High (`xhigh`) and Max (`max`) are sent only when the model documents a value with that name. Max is never quietly turned into another model's top level. In the menu, levels the chosen model doesn't support are greyed out. A level that isn't supported is refused before anything is sent, and the error lists the levels that are. Auto effort moves to the nearest level the model does support and says so in the reply details.
+
+### Main model: Kimi K3.1 Pro on NVIDIA NIM (free)
+
+LLMRaki's main model is **Kimi K3.1 Pro** from Moonshot AI. It's an open-weights model, served free through NVIDIA NIM. On the independent [Artificial Analysis Intelligence Index](https://artificialanalysis.ai/leaderboards/models) it's the top open-weights model: 46, against 33 for DeepSeek V4.1 Flash, 32 for GLM-5.3 and 29 for MiniMax M3.1-Flash. Proprietary models still score higher; Claude Opus 5.5 is at 59.
+
+- **Getting a key:** sign in at [build.nvidia.com](https://build.nvidia.com) (no card needed), open **API Keys**, and create a key (`nvapi-…`). Paste it into Settings → NVIDIA NIM in either app. **Check key** sends one tiny request to confirm the key works and that the model accepts the effort setting.
+- **Limits:** free use allows about 40 requests a minute across the account and is meant for development and testing.
+- **Effort:** Kimi always reasons. Its effort levels are Low, High and Max (Moonshot documents no Medium). Its reasoning is never shown or saved; during multi-step tool use it is sent back to the model, as Moonshot requires.
+- **Other models:** the same key also reaches GLM-5.3-Flash, Nemotron 3 Ultra, MiniMax M3.1-Flash and others, which are listed in the model menu.
+- **Backup:** NVIDIA is first in the extension's list of free backups.
+- **When Kimi is busy:** NVIDIA's free queue for Kimi fills up at busy times. Kimi then gets one quick retry, and if it's still busy, **MiniMax M3.1-Flash** answers instead, on the same free key. In a benchmark on 12 Dec 2026 MiniMax passed all six tasks and was never refused. Every reply MiniMax gives says so: in a note under the reply in the extension, a notice in the desktop app, and the reply's details in both. During a multi-step task, Kimi is skipped for a minute after it's found busy. If MiniMax is busy too, LLMRaki waits and retries for up to about a minute and a half, showing a countdown. No effort setting is sent to MiniMax on NVIDIA, because NVIDIA doesn't publish one. In the extension, turning off **Free backups** in Settings also turns off this switch.
+
+To compare models on your own key, run `NVIDIA_API_KEY=nvapi-… npm run bench:models`. It runs six graded tasks on each model and prints the pass rate, total time and tokens: reasoning, code generation, bug fixing, tool use, data extraction and long-context recall. Generated code runs in a separate Node process with file, network and child-process access blocked.
+
+### MiniMax and Qwen
+
+- **MiniMax** (`MiniMax-M3.1-Flash`, `MiniMax-M3`): add an API key in Settings. M3.1-Flash supports all five effort levels and always thinks before answering. Its reasoning comes back separately and is never shown or saved. MiniMax's docs don't list effort values for M3, so none are sent for it.
+- **Qwen3.8-27B** runs on your own OpenAI-compatible server, for example `vllm serve Qwen/Qwen3.8-27B` or SGLang. Hosted Qwen Cloud isn't available yet. In Settings, enter the server address (default `http://localhost:8000/v1`), an optional key, and the model ID. The model supports Low, Medium and Extra High effort, and only under its exact ID `Qwen/Qwen3.8-27B`. If the server returns the model's reasoning inside the answer, LLMRaki removes it before showing the reply. It's a 27B model, so it needs a capable GPU. Without one, use Groq's hosted `qwen/qwen3.8-27b` (free key).
+- In the desktop app, Edit and Auto mode (the coding agent: search, read and edit files, run commands) now run on OpenAI, MiniMax and Qwen as well as Gemini. In the extension, every provider can use Edit and Auto on web pages. For Qwen, start your server with tool calling turned on.
+
+The verified model list lives in `shared/modelCatalog.ts`. Each entry is checked against the provider's documentation and dated. Run `npm run test:models` for the unit tests.
+
 ## Screenshots
 
 ![Screenshot 1](https://drive.google.com/thumbnail?id=1EzA3xyCWtnzzAQlTsgkyzxB-BkxmM11S&sz=w1600)
@@ -44,6 +77,7 @@ npm run build:win   # produces an NSIS installer in dist/ (run on Windows, or cr
 - Streaming chat with Markdown rendering, saved chat history, and a Stop button
 - **Attach page**: sends your selected text, or the page's visible text if nothing is selected, along with the message. Off by default and resets after each message; the browser asks for permission the first time
 - Open it with the toolbar icon or `Ctrl+Shift+L` (`Cmd+Shift+L` on macOS)
+- **Scrape content** (top of the panel): copies the whole page in the current tab to the clipboard as Markdown, ready to paste anywhere. That covers the title and address; all visible text with its headings, lists, tables, code blocks and images; links in place; and a list of every link on the page, including ones in hidden menus. Embedded frames with real content are included too. Only what the page has already loaded is copied, so scroll first on pages that load more as you go. The first time, Chrome asks for permission to read pages
 - **Automations**: repeatable tasks kept in `automations/<name>/` — an `AUTOMATION.md` (instructions, trigger word, mode) plus a `media/` folder of files used on every run, such as a résumé. They're bundled into the extension at build time; type the trigger word (e.g. `CODE COLDDM`) or press Run in Settings, and LLMRaki attaches the instructions and media automatically. When an automation needs your decision, LLMRaki asks it in the panel with one button per answer (plus a sound and a notification) and carries on after you answer. An `autoApprove` site list lets its send/submit clicks run without a prompt each time, but only after you've answered. Its trackers are kept as memory files you can view in Settings → Memory. See `automations/INDEX.md`. `media/` folders are git-ignored so personal files are never pushed
 - **Attach files** with the paperclip, by dragging them onto the panel, or by pasting an image: PDF, Word (.docx), text, Markdown, CSV, JSON, HTML and code files are read as text; PNG, JPG, WebP and GIF images are sent for the model to look at. Up to 6 files per message
 - Three modes, switched below the message box:

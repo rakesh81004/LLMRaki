@@ -5,7 +5,8 @@
 // is unavailable it throws LimitedError, and the provider chain decides whether to move to another
 // provider or wait and retry.
 import { checkGeminiKey } from './gemini'
-import { busyDelaySeconds, clearBusy, isTransientStatus, LimitedError, parseRetrySeconds, type LimitReason } from './limits'
+import { busyDelaySeconds, clearBusy, EffortRejectedError, isTransientStatus, LimitedError, parseRetrySeconds, type LimitReason } from './limits'
+import { effortRejectionMessage, isEffortRejection, type AppliedEffort } from '../../shared/modelCatalog'
 import type { Settings } from './types'
 
 // Models that can't take requests until a given time, and why — shared by every request in this panel.
@@ -81,7 +82,9 @@ export async function geminiRequest(
   makeUrl: (model: string) => string,
   // A function when the body depends on which model is being tried.
   body: unknown | ((model: string) => unknown),
-  signal: AbortSignal
+  signal: AbortSignal,
+  // The effort setting included in the body for a given model, so a rejection of it is reported as such.
+  effortFor?: (model: string) => AppliedEffort | undefined
 ): Promise<{ response: Response; model: string }> {
   if (!settings.geminiKey) throw new Error('No Gemini API key set. Add one in Settings.')
   const candidates = await candidateModels(settings)
@@ -109,6 +112,11 @@ export async function geminiRequest(
       return { response, model }
     }
     const text = await response.text().catch(() => '')
+    // The model refused the thinking level: say so plainly rather than treating the model as unusable.
+    const applied = effortFor?.(model)
+    if (applied && isEffortRejection(response.status, text, applied)) {
+      throw new EffortRejectedError(effortRejectionMessage('gemini', model, applied, errorMessage(text)))
+    }
     if (response.status === 429) {
       cool(model, parseRetrySeconds(text) ?? 60, 'rate')
       continue

@@ -4,6 +4,12 @@ import { defineConfig, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 
 const outDir = resolve(__dirname, '../dist-extension')
+
+// Optional keys for this machine only, e.g. {"minimaxKey": "…", "provider": "minimax"}. The file is
+// git-ignored; its values are copied into the extension's storage once, the first time the panel
+// opens, exactly as if they had been typed into Settings.
+const seedPath = resolve(__dirname, '.local-keys.json')
+const localSeed: { minimaxKey?: string; nvidiaKey?: string; provider?: string } = existsSync(seedPath) ? JSON.parse(readFileSync(seedPath, 'utf8')) : {}
 const automationsDir = resolve(__dirname, '../automations')
 
 // Stamps each build with an id, in both the manifest (which Chrome only re-reads on a reload) and
@@ -106,6 +112,9 @@ export default defineConfig({
   base: './',
   publicDir: resolve(__dirname, 'public'),
   plugins: [react(), buildStamp(), bundleAutomations()],
+  define: {
+    __LOCAL_SEED__: JSON.stringify(localSeed)
+  },
   build: {
     outDir,
     emptyOutDir: true,

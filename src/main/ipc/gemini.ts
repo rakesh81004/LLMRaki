@@ -3,6 +3,20 @@ import { promises as fs } from 'fs'
 import path from 'path'
 import { exec } from 'child_process'
 import { getDecryptedGeminiKey, getGeminiModel } from './settings'
+import {
+  effortRejectionMessage,
+  findModel,
+  isEffortRejection,
+  recordCall,
+  recordUsage,
+  withEffort,
+  isBusyStatus,
+  PROVIDER_NAMES,
+  type AppliedEffort,
+  type FixedEffort,
+  type ProviderId
+} from '../../../shared/modelCatalog'
+import { failRun, finishRun, startRun, type ChatOptions, type ModelRun } from './modelRun'
 import { findMatchingFiles, IGNORED_DIRS, MAX_FILE_SIZE, extractKeywords } from './search'
 import type { ChatMessage } from './openai'
 
@@ -110,21 +124,23 @@ async function getCandidateModels(apiKey: string, preferredModel: string): Promi
   return [preferredModel, ...rest]
 }
 
-interface GeminiFunctionCall {
+export interface GeminiFunctionCall {
   name: string
   args?: Record<string, unknown>
 }
-interface GeminiPart {
+export interface GeminiPart {
   text?: string
   functionCall?: GeminiFunctionCall
   functionResponse?: { name: string; response: Record<string, unknown> }
   inlineData?: { mimeType: string; data: string }
+  // Another provider's reasoning for this turn, kept only to be sent back to it (never shown).
+  reasoningContent?: string
 }
-interface GeminiContent {
+export interface GeminiContent {
   role: string
   parts: GeminiPart[]
 }
-interface GeminiGenerateResponse {
+export interface GeminiGenerateResponse {
   candidates?: { content?: { parts?: GeminiPart[] }; finishReason?: string }[]
   promptFeedback?: { blockReason?: string }
 }
@@ -150,6 +166,35 @@ function toGeminiContents(messages: ChatMessage[]): {
     : { contents }
 }
 
+// The documented thinking level for one model (Gemini 3 and later), or nothing when the catalogue
+// has no verified value for it — each fallback model is checked on its own.
+function effortBody<T extends Record<string, unknown>>(model: string, body: T, level: FixedEffort): { body: T; applied: AppliedEffort } {
+  return withEffort(body, findModel('gemini', model), level)
+}
+
+function recordGeminiUsage(run: ModelRun, meta: unknown): void {
+  const m = meta as { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number } | undefined
+  if (!m) return
+  const output =
+    m.candidatesTokenCount === undefined && m.thoughtsTokenCount === undefined
+      ? undefined
+      : (m.candidatesTokenCount ?? 0) + (m.thoughtsTokenCount ?? 0)
+  recordUsage(run.trace, m.promptTokenCount, output)
+}
+
+// A 400 that rejects the thinking level is reported as exactly that.
+export function describeFailure(
+  model: string,
+  status: number,
+  text: string,
+  applied: AppliedEffort,
+  provider: ProviderId = 'gemini'
+): string {
+  return isEffortRejection(status, text, applied)
+    ? effortRejectionMessage(provider, model, applied, text)
+    : `${model} (${status}): ${text}`
+}
+
 function isNonRetryable(status: number): boolean {
   return status === 400 || status === 401
 }
@@ -163,7 +208,7 @@ function parseRetryDelaySeconds(errorText: string): number | null {
 
 const MAX_RATE_LIMIT_WAIT_SECONDS = 90
 
-function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+export function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(new DOMException('Aborted', 'AbortError'))
@@ -184,7 +229,8 @@ function sleepUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
 async function streamGeminiChat(
   win: BrowserWindow,
   requestId: string,
-  messages: ChatMessage[]
+  messages: ChatMessage[],
+  options?: ChatOptions
 ): Promise<void> {
   const channel = (suffix: string) => `ai:${suffix}:${requestId}`
   const apiKey = await getDecryptedGeminiKey()
@@ -197,9 +243,20 @@ async function streamGeminiChat(
   const preferredModel = await getGeminiModel()
   const controller = new AbortController()
   activeRequests.set(requestId, controller)
-  const body = JSON.stringify(toGeminiContents(messages))
+  const baseBody = toGeminiContents(messages) as Record<string, unknown>
+  const run = await startRun('gemini', preferredModel, messages, options, false)
+  const fail = (message: string): void => {
+    failRun(run, message)
+    win.webContents.send(channel('error'), message)
+  }
+  let usedApplied: AppliedEffort | undefined
 
   try {
+    // An effort level this model doesn't support is refused before anything is sent.
+    if (run.problem) {
+      fail(run.problem)
+      return
+    }
     const candidates = await getCandidateModels(apiKey, preferredModel)
     let response: Response | undefined
     let usedModel = preferredModel
@@ -212,12 +269,13 @@ async function streamGeminiChat(
 
       for (const candidate of candidates) {
         const url = `https://generativelanguage.googleapis.com/v1beta/models/${candidate}:streamGenerateContent?alt=sse&key=${apiKey}`
+        const { body, applied } = effortBody(candidate, baseBody, run.level)
         let attempt: Response
         try {
           attempt = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body,
+            body: JSON.stringify(body),
             signal: controller.signal
           })
         } catch (err) {
@@ -230,11 +288,12 @@ async function streamGeminiChat(
         if (attempt.ok && attempt.body) {
           response = attempt
           usedModel = candidate
+          usedApplied = applied
           break
         }
 
         const text = await attempt.text().catch(() => '')
-        attemptErrors.push(`${candidate} (${attempt.status}): ${text}`)
+        attemptErrors.push(describeFailure(candidate, attempt.status, text, applied))
         if (attempt.status === 429) {
           const delay = parseRetryDelaySeconds(text)
           if (delay !== null) minRetryDelay = minRetryDelay === null ? delay : Math.min(minRetryDelay, delay)
@@ -260,10 +319,11 @@ async function streamGeminiChat(
         attemptErrors.length > 1
           ? `All ${attemptErrors.length} attempted models failed:\n` + attemptErrors.join('\n')
           : (attemptErrors[0] ?? 'All Gemini models failed.')
-      win.webContents.send(channel('error'), summary)
+      fail(summary)
       return
     }
 
+    recordCall(run.trace, 'gemini', usedModel, usedApplied)
     if (usedModel !== preferredModel) {
       win.webContents.send(channel('modelSwitched'), usedModel)
     }
@@ -271,6 +331,7 @@ async function streamGeminiChat(
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
     let buffer = ''
+    let streamUsage: unknown
 
     for (;;) {
       const { done, value } = await reader.read()
@@ -286,6 +347,7 @@ async function streamGeminiChat(
         if (!data) continue
         try {
           const parsed = JSON.parse(data)
+          if (parsed.usageMetadata) streamUsage = parsed.usageMetadata
           const delta = parsed.candidates?.[0]?.content?.parts?.[0]?.text
           if (delta) {
             win.webContents.send(channel('chunk'), delta)
@@ -293,16 +355,17 @@ async function streamGeminiChat(
         } catch {}
       }
     }
+    recordGeminiUsage(run, streamUsage)
     win.webContents.send(channel('done'))
   } catch (err) {
     if (controller.signal.aborted) {
       win.webContents.send(channel('done'))
     } else {
-      const message = err instanceof Error ? err.message : String(err)
-      win.webContents.send(channel('error'), message)
+      fail(err instanceof Error ? err.message : String(err))
     }
   } finally {
     activeRequests.delete(requestId)
+    finishRun(win, requestId, run, controller.signal.aborted)
   }
 }
 
@@ -392,7 +455,7 @@ const EDIT_TOOL_DECLS = [
   }
 ]
 
-function buildTools(mode: AgentMode): { functionDeclarations: unknown[] }[] {
+export function buildTools(mode: AgentMode): { functionDeclarations: unknown[] }[] {
   const decls = mode === 'ask' ? READ_TOOL_DECLS : [...READ_TOOL_DECLS, ...EDIT_TOOL_DECLS]
   return [{ functionDeclarations: decls }]
 }
@@ -738,12 +801,17 @@ async function callGeminiOnce(
   contents: GeminiContent[],
   systemInstruction: { parts: { text: string }[] } | undefined,
   tools: ReturnType<typeof buildTools> | null,
-  signal: AbortSignal
-): Promise<{ ok: true; data: GeminiGenerateResponse } | { ok: false; status: number; text: string }> {
+  signal: AbortSignal,
+  level: FixedEffort
+): Promise<
+  | { ok: true; data: GeminiGenerateResponse; applied: AppliedEffort }
+  | { ok: false; status: number; text: string; applied: AppliedEffort }
+> {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`
-  const body: Record<string, unknown> = { contents }
-  if (systemInstruction) body.systemInstruction = systemInstruction
-  if (tools) body.tools = tools
+  const base: Record<string, unknown> = { contents }
+  if (systemInstruction) base.systemInstruction = systemInstruction
+  if (tools) base.tools = tools
+  const { body, applied } = effortBody(model, base, level)
 
   let response: Response
   try {
@@ -755,36 +823,85 @@ async function callGeminiOnce(
     })
   } catch (err) {
     if (signal.aborted) throw err
-    return { ok: false, status: 0, text: err instanceof Error ? err.message : String(err) }
+    return { ok: false, status: 0, text: err instanceof Error ? err.message : String(err), applied }
   }
 
   if (!response.ok) {
     const text = await response.text().catch(() => '')
-    return { ok: false, status: response.status, text }
+    return { ok: false, status: response.status, text, applied }
   }
   const data = (await response.json()) as GeminiGenerateResponse
-  return { ok: true, data }
+  return { ok: true, data, applied }
 }
 
-async function runGeminiAgent(
+// The model behind the coding agent. The agent loop works in Gemini's content format; other
+// providers (OpenAI, MiniMax, a Qwen server) plug in through a translating backend (compat.ts).
+export interface AgentBackend {
+  providerId: ProviderId
+  preferredModel: string
+  // Models to try in order when one is rate-limited or unavailable.
+  candidates: () => Promise<string[]>
+  call: (
+    model: string,
+    contents: GeminiContent[],
+    systemInstruction: { parts: { text: string }[] } | undefined,
+    tools: ReturnType<typeof buildTools> | null,
+    signal: AbortSignal,
+    level: FixedEffort
+  ) => Promise<
+    | { ok: true; data: GeminiGenerateResponse; applied: AppliedEffort }
+    | { ok: false; status: number; text: string; applied: AppliedEffort }
+  >
+}
+
+async function geminiBackend(): Promise<AgentBackend | null> {
+  const apiKey = await getDecryptedGeminiKey()
+  if (!apiKey) return null
+  const preferredModel = await getGeminiModel()
+  return {
+    providerId: 'gemini',
+    preferredModel,
+    candidates: () => getCandidateModels(apiKey, preferredModel),
+    call: (model, contents, systemInstruction, tools, signal, level) =>
+      callGeminiOnce(apiKey, model, contents, systemInstruction, tools, signal, level)
+  }
+}
+
+export async function runGeminiAgent(
   win: BrowserWindow,
   requestId: string,
   messages: ChatMessage[],
   rootFolder: string,
-  mode: AgentMode
+  mode: AgentMode,
+  options?: ChatOptions,
+  givenBackend?: AgentBackend
 ): Promise<void> {
   const channel = (suffix: string) => `ai:${suffix}:${requestId}`
-  const decryptedKey = await getDecryptedGeminiKey()
+  const found = givenBackend ?? (await geminiBackend())
 
-  if (!decryptedKey) {
+  if (!found) {
     win.webContents.send(channel('error'), 'No Gemini API key set. Add one in Settings.')
     return
   }
-  const apiKey: string = decryptedKey
+  const backend: AgentBackend = found
+  const providerName = PROVIDER_NAMES[backend.providerId]
 
-  const preferredModel = await getGeminiModel()
+  const preferredModel = backend.preferredModel
   const controller = new AbortController()
   activeRequests.set(requestId, controller)
+  const run = await startRun(backend.providerId, preferredModel, messages, options, true)
+  // Refused before anything is sent: an effort level this model doesn't support.
+  const effortProblem = run.problem
+  const fail = (message: string): void => {
+    failRun(run, message)
+    win.webContents.send(channel('error'), message)
+  }
+  if (effortProblem) {
+    fail(effortProblem)
+    activeRequests.delete(requestId)
+    finishRun(win, requestId, run, false)
+    return
+  }
 
   try {
     const converted = toGeminiContents(messages)
@@ -820,7 +937,7 @@ async function runGeminiAgent(
       : { parts: [citationInstruction, efficiencyInstruction, modeInstruction] }
     const tools = buildTools(mode)
 
-    const allCandidates = await getCandidateModels(apiKey, preferredModel)
+    const allCandidates = await backend.candidates()
     const rateLimited = new Set<string>()
     let lastUsedModel = preferredModel
 
@@ -837,21 +954,28 @@ async function runGeminiAgent(
         let allRateLimited = candidates.length > 0
 
         for (const candidate of candidates) {
-          const result = await callGeminiOnce(
-            apiKey,
+          const result = await backend.call(
             candidate,
             requestContents,
             systemInstruction,
             tools,
-            controller.signal
+            controller.signal,
+            run.level
           )
-          if (result.ok) return { model: candidate, data: result.data }
-          errors.push(`${candidate} (${result.status}): ${result.text}`)
+          if (result.ok) {
+            recordCall(run.trace, backend.providerId, candidate, result.applied)
+            recordGeminiUsage(run, (result.data as { usageMetadata?: unknown }).usageMetadata)
+            return { model: candidate, data: result.data }
+          }
+          errors.push(describeFailure(candidate, result.status, result.text, result.applied, backend.providerId))
           if (result.status === 429) {
             rateLimited.add(candidate)
             const delay = parseRetryDelaySeconds(result.text)
             if (delay !== null) minRetryDelay = minRetryDelay === null ? delay : Math.min(minRetryDelay, delay)
           } else {
+            // A model whose server is busy is skipped for the rest of this task, so each step
+            // doesn't wait on it again before reaching the stand-in that's answering.
+            if (isBusyStatus(result.status)) rateLimited.add(candidate)
             allRateLimited = false
           }
           if (isNonRetryable(result.status)) {
@@ -876,13 +1000,13 @@ async function runGeminiAgent(
         error:
           errors.length > 1
             ? `All ${errors.length} attempted models failed:\n` + errors.join('\n')
-            : (errors[0] ?? 'All Gemini models failed.')
+            : (errors[0] ?? `All ${providerName} models failed.`)
       }
     }
 
     const first = await callWithFallback(contents)
     if ('error' in first) {
-      win.webContents.send(channel('error'), first.error)
+      fail(first.error)
       return
     }
     let model = first.model
@@ -909,9 +1033,8 @@ async function runGeminiAgent(
           const blockReason = data.promptFeedback?.blockReason
 
           if (blockReason || finishReason === 'SAFETY' || finishReason === 'RECITATION') {
-            win.webContents.send(
-              channel('error'),
-              `Gemini declined to answer (${blockReason ?? finishReason}) — try rephrasing your question.`
+            fail(
+              `${providerName} declined to answer (${blockReason ?? finishReason}) — try rephrasing your question.`
             )
             return
           }
@@ -932,7 +1055,7 @@ async function runGeminiAgent(
             ]
             const retry = await callWithFallback(contents)
             if ('error' in retry) {
-              win.webContents.send(channel('error'), retry.error)
+              fail(retry.error)
               return
             }
             if (retry.model !== lastUsedModel) {
@@ -944,9 +1067,8 @@ async function runGeminiAgent(
           }
 
           const reasonHint = finishReason ? ` (finishReason: ${finishReason})` : ''
-          win.webContents.send(
-            channel('error'),
-            `Gemini returned an empty response twice in a row${reasonHint}. Try asking a more specific or shorter question.`
+          fail(
+            `${providerName} returned an empty response twice in a row${reasonHint}. Try asking a more specific or shorter question.`
           )
           return
         }
@@ -998,7 +1120,7 @@ async function runGeminiAgent(
 
       const next = await callWithFallback(contents)
       if ('error' in next) {
-        win.webContents.send(channel('error'), next.error)
+        fail(next.error)
         return
       }
       if (next.model !== lastUsedModel) {
@@ -1012,11 +1134,23 @@ async function runGeminiAgent(
     if (controller.signal.aborted) {
       win.webContents.send(channel('done'))
     } else {
-      win.webContents.send(channel('error'), err instanceof Error ? err.message : String(err))
+      fail(err instanceof Error ? err.message : String(err))
     }
   } finally {
     activeRequests.delete(requestId)
     readFilesByRequest.delete(requestId)
+    finishRun(win, requestId, run, controller.signal.aborted)
+  }
+}
+
+// Stops a running request or agent task and turns down any permission prompt it's waiting on.
+export function cancelAgentRequest(requestId: string): void {
+  activeRequests.get(requestId)?.abort()
+  for (const [permissionId, resolve] of pendingPermissions) {
+    if (permissionId.startsWith(`${requestId}-`)) {
+      resolve(false)
+      pendingPermissions.delete(permissionId)
+    }
   }
 }
 
@@ -1028,14 +1162,15 @@ export function registerGeminiHandlers(): void {
       requestId: string,
       messages: ChatMessage[],
       rootFolder?: string | null,
-      mode?: AgentMode
+      mode?: AgentMode,
+      options?: ChatOptions
     ) => {
       const win = BrowserWindow.fromWebContents(event.sender)
       if (!win) return
       if (rootFolder) {
-        void runGeminiAgent(win, requestId, messages, rootFolder, mode ?? 'ask')
+        void runGeminiAgent(win, requestId, messages, rootFolder, mode ?? 'ask', options)
       } else {
-        void streamGeminiChat(win, requestId, messages)
+        void streamGeminiChat(win, requestId, messages, options)
       }
     }
   )
@@ -1048,15 +1183,7 @@ export function registerGeminiHandlers(): void {
     }
   })
 
-  ipcMain.handle('gemini:cancel', async (_e, requestId: string) => {
-    activeRequests.get(requestId)?.abort()
-    for (const [permissionId, resolve] of pendingPermissions) {
-      if (permissionId.startsWith(`${requestId}-`)) {
-        resolve(false)
-        pendingPermissions.delete(permissionId)
-      }
-    }
-  })
+  ipcMain.handle('gemini:cancel', async (_e, requestId: string) => cancelAgentRequest(requestId))
 
   ipcMain.handle('gemini:listModels', async (): Promise<GeminiModelInfo[]> => {
     const apiKey = await getDecryptedGeminiKey()

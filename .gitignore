@@ -8,3 +8,5 @@ dist-extension
 
 # Automation media (résumés and other personal files) stays on this machine
 automations/*/media/
+# Machine-only API keys seeded into the extension at build time
+extension/.local-keys.json

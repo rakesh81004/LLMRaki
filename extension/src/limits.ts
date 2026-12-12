@@ -1,3 +1,4 @@
+import type { AppliedEffort } from '../../shared/modelCatalog'
 import type { Provider } from './types'
 
 // Why a provider can't take requests for now: its free quota is used up ('rate'), or its servers are
@@ -17,14 +18,21 @@ export class LimitedError extends Error {
   }
 }
 
+// Thrown when a provider rejects the effort setting itself. Reported as-is: moving to another
+// provider would hide that the chosen setting didn't work.
+export class EffortRejectedError extends Error {}
+
 // Thrown when a request is bigger than a provider accepts (e.g. Groq's free 8K-tokens-per-minute cap).
 export class TooLargeError extends Error {}
 
 export interface RateLimitHooks {
   // Called before waiting, with how long the wait will be and why.
   onWait?: (seconds: number, reason: LimitReason) => void
-  // Called with the provider and model that actually answered.
-  onAnswer?: (provider: Provider, model: string) => void
+  // Called with the provider and model that actually answered, and the effort setting the
+  // provider accepted with that request (if any was sent).
+  onAnswer?: (provider: Provider, model: string, effort?: AppliedEffort) => void
+  // Token counts for one model call, when the provider reports them.
+  onUsage?: (inputTokens?: number, outputTokens?: number) => void
 }
 
 // Server-side trouble that usually clears up within seconds: worth retrying, not reporting.

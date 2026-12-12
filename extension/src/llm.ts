@@ -6,6 +6,7 @@ import { geminiRequest } from './geminiRequest'
 import {
   busyDelaySeconds,
   clearBusy,
+  EffortRejectedError,
   isTransientStatus,
   LimitedError,
   parseRetrySeconds,
@@ -23,29 +24,108 @@ import {
   type WireImage,
   type WireMessage
 } from './providers'
+import {
+  effortRejectionMessage,
+  fallbackModelsFor,
+  findModel,
+  isEffortRejection,
+  ollamaRecord,
+  outOfCreditMessage,
+  withEffort,
+  stripThinking,
+  ThinkingFilter,
+  type AppliedEffort,
+  type FixedEffort,
+  type ModelRecord
+} from '../../shared/modelCatalog'
 import type { ChatMessage, Provider, Settings } from './types'
 
 export type { RateLimitHooks } from './limits'
+
+// ---- Model records and effort ----
+
+// Ollama describes each model's thinking control itself; asked once per model per panel session.
+const ollamaRecords = new Map<string, Promise<ModelRecord>>()
+
+export function ollamaModelRecord(model: string): Promise<ModelRecord> {
+  let record = ollamaRecords.get(model)
+  if (!record) {
+    record = fetch(`${OLLAMA_BASE_URL}/api/show`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model }),
+      signal: AbortSignal.timeout(3000)
+    })
+      .then((r) => (r.ok ? r.json() : {}))
+      .then((data) => ollamaRecord(model, data))
+      .catch(() => ollamaRecord(model, {}))
+    ollamaRecords.set(model, record)
+  }
+  return record
+}
+
+export async function modelRecord(provider: Provider, model: string): Promise<ModelRecord> {
+  return provider === 'ollama' ? ollamaModelRecord(model) : findModel(provider, model)
+}
+
+// The effort level for this request: resolved per message by the caller, or the chosen default.
+function effortLevel(settings: Settings): FixedEffort {
+  if (settings.runEffort) return settings.runEffort
+  return settings.effort && settings.effort !== 'auto' ? settings.effort : 'medium'
+}
+
+function geminiUsage(meta: unknown, hooks: RateLimitHooks): void {
+  const m = meta as { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number } | undefined
+  if (!m) return
+  const output = m.candidatesTokenCount === undefined && m.thoughtsTokenCount === undefined ? undefined : (m.candidatesTokenCount ?? 0) + (m.thoughtsTokenCount ?? 0)
+  hooks.onUsage?.(m.promptTokenCount, output)
+}
+
+function compatUsage(usage: unknown, hooks: RateLimitHooks): void {
+  const u = usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
+  if (u) hooks.onUsage?.(u.prompt_tokens, u.completion_tokens)
+}
 
 // Per-minute limits reset within a minute or so; anything longer is a daily limit, not worth waiting out.
 const MAX_WAIT_SECONDS = 90
 // Enough rounds to ride out a minute or two of "high demand" (back-off 5s, 10s, 20s, 30s…) before giving up.
 const MAX_WAIT_ROUNDS = 7
 
-const BACKUP_ORDER: Provider[] = ['gemini', 'groq', 'mistral']
+const BACKUP_ORDER: Provider[] = ['nvidia', 'gemini', 'groq', 'mistral']
+// Paid or self-hosted providers that can answer when Auto picks them, but aren't used as free backups.
+const OTHER_PROVIDERS: Provider[] = ['minimax', 'openai', 'qwen']
 
-// OpenAI, Groq and Mistral all speak the OpenAI chat-completions format.
-type CompatProvider = 'openai' | 'groq' | 'mistral'
-const COMPAT: Record<CompatProvider, { url: string; key: (s: Settings) => string }> = {
-  openai: { url: 'https://api.openai.com/v1/chat/completions', key: (s) => s.openaiKey },
-  groq: { url: 'https://api.groq.com/openai/v1/chat/completions', key: (s) => s.groqKey },
-  mistral: { url: 'https://api.mistral.ai/v1/chat/completions', key: (s) => s.mistralKey }
+// OpenAI, Groq, Mistral, MiniMax and a self-hosted Qwen server all speak the OpenAI chat-completions format.
+type CompatProvider = 'openai' | 'groq' | 'mistral' | 'minimax' | 'qwen' | 'nvidia'
+const COMPAT: Record<CompatProvider, { url: (s: Settings) => string; key: (s: Settings) => string }> = {
+  openai: { url: () => 'https://api.openai.com/v1/chat/completions', key: (s) => s.openaiKey },
+  groq: { url: () => 'https://api.groq.com/openai/v1/chat/completions', key: (s) => s.groqKey },
+  mistral: { url: () => 'https://api.mistral.ai/v1/chat/completions', key: (s) => s.mistralKey },
+  minimax: { url: () => 'https://api.minimax.io/v1/chat/completions', key: (s) => s.minimaxKey },
+  qwen: { url: (s) => `${qwenBase(s)}/chat/completions`, key: (s) => s.qwenKey },
+  nvidia: { url: () => 'https://integrate.api.nvidia.com/v1/chat/completions', key: (s) => s.nvidiaKey }
+}
+
+export function qwenBase(settings: Settings): string {
+  return settings.qwenBaseUrl.trim().replace(/\/+$/, '')
 }
 
 function hasKey(settings: Settings, provider: Provider): boolean {
   if (provider === 'gemini') return !!settings.geminiKey
   if (provider === 'ollama') return true
+  // A self-hosted Qwen server may not need a key; it counts once its address is set.
+  if (provider === 'qwen') return !!qwenBase(settings)
   return !!COMPAT[provider].key(settings)
+}
+
+// Providers ready to take requests: the chosen one first, then any other with a key. Ollama counts
+// only when it's the chosen provider, since it may not be installed or running otherwise.
+export function configuredProviders(settings: Settings): Provider[] {
+  const order: Provider[] = [settings.provider, ...BACKUP_ORDER, ...OTHER_PROVIDERS]
+  // Local servers (Ollama, self-hosted Qwen) only count when chosen or, for Qwen, given a key: they may not be running.
+  return [...new Set(order)].filter((p) =>
+    p === 'ollama' ? settings.provider === 'ollama' : p === 'qwen' ? settings.provider === 'qwen' || (!!settings.qwenKey && hasKey(settings, p)) : hasKey(settings, p)
+  )
 }
 
 export function providerChain(settings: Settings): Provider[] {
@@ -97,7 +177,7 @@ async function runChain<T>(
       try {
         return await attempt(provider)
       } catch (err) {
-        if (signal.aborted) throw err
+        if (signal.aborted || err instanceof EffortRejectedError) throw err
         if (err instanceof LimitedError) {
           const entry = { until: err.until, reason: err.reason }
           if (provider !== 'gemini') coolingUntil.set(provider, entry)
@@ -132,27 +212,86 @@ async function runChain<T>(
 
 // Sends an OpenAI-format request to OpenAI, Groq or Mistral, turning rate limits into LimitedError
 // and oversized requests into TooLargeError so the chain can move on.
-async function compatFetch(provider: CompatProvider, settings: Settings, body: object, signal: AbortSignal): Promise<Response> {
+type CompatBody = Record<string, unknown> | ((model: string) => Record<string, unknown>)
+
+// Models on a provider that answered "busy" recently, skipped until the time given, so a multi-step
+// task goes straight to the stand-in instead of knocking on a full server at every step.
+const modelCoolingUntil = new Map<string, number>()
+const MODEL_COOLDOWN_MS = 60_000
+
+// The chosen model first; while its server is busy, each stand-in in turn (Kimi → MiniMax on NVIDIA),
+// unless backups are turned off in Settings. Resolves with the model that actually answered.
+async function compatFetch(
+  provider: CompatProvider,
+  settings: Settings,
+  body: CompatBody,
+  signal: AbortSignal
+): Promise<{ response: Response; applied: AppliedEffort; model: string }> {
+  const chosen = modelFor(settings, provider)
+  const all = [chosen, ...(settings.fallback !== false ? fallbackModelsFor(provider, chosen) : [])]
+  const ready = all.filter((m) => (modelCoolingUntil.get(`${provider}:${m}`) ?? 0) <= Date.now())
+  const models = ready.length > 0 ? ready : all
+  let lastLimit: LimitedError | null = null
+  for (const [i, model] of models.entries()) {
+    try {
+      const sent = await compatFetchModel(provider, settings, model, typeof body === 'function' ? body(model) : body, signal)
+      modelCoolingUntil.delete(`${provider}:${model}`)
+      return { ...sent, model }
+    } catch (err) {
+      // Only a busy or rate-limited server moves on to the next model; any other error is the answer.
+      if (!(err instanceof LimitedError) || i === models.length - 1) throw err
+      modelCoolingUntil.set(`${provider}:${model}`, Math.max(err.until, Date.now() + MODEL_COOLDOWN_MS))
+      lastLimit = err
+    }
+  }
+  throw lastLimit ?? new Error(`${PROVIDER_LABELS[provider]} couldn't take this request.`)
+}
+
+async function compatFetchModel(
+  provider: CompatProvider,
+  settings: Settings,
+  model: string,
+  body: Record<string, unknown>,
+  signal: AbortSignal
+): Promise<{ response: Response; applied: AppliedEffort }> {
   const key = COMPAT[provider].key(settings)
-  if (!key) throw new Error(`No ${PROVIDER_LABELS[provider]} API key set. Add one in Settings.`)
+  if (!key && provider !== 'qwen') throw new Error(`No ${PROVIDER_LABELS[provider]} API key set. Add one in Settings.`)
+  if (provider === 'qwen' && !qwenBase(settings)) throw new Error('No Qwen server address set. Add it in Settings.')
+  // reasoning_effort goes in only when this exact model documents a value for the chosen level.
+  const record = findModel(provider, model)
+  const floor = record.capabilities.minOutputTokens
+  const { body: withLevel, applied } = withEffort(
+    // Room for the model's reasoning as well as the answer, when the provider recommends it.
+    { model, ...body, ...(floor ? { max_tokens: floor } : {}) },
+    record,
+    effortLevel(settings)
+  )
   let response: Response
   try {
-    response = await fetch(COMPAT[provider].url, {
+    response = await fetch(COMPAT[provider].url(settings), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
-      body: JSON.stringify({ model: modelFor(settings, provider), ...body }),
+      headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
+      body: JSON.stringify(withLevel),
       signal
     })
   } catch (err) {
     if (signal.aborted) throw err
+    if (provider === 'qwen') {
+      throw new Error(`Couldn't reach your Qwen server at ${qwenBase(settings)}. Check that it's running (for example "vllm serve Qwen/Qwen3.8-27B") and the address in Settings.`)
+    }
     // A dropped connection: treat like a busy server and retry shortly.
     throw new LimitedError(provider, Date.now() + busyDelaySeconds(provider) * 1000, 'busy')
   }
   if (response.ok) {
     clearBusy(provider)
-    return response
+    return { response, applied }
   }
   const text = await response.clone().text().catch(() => '')
+  if (isEffortRejection(response.status, text, applied)) {
+    throw new EffortRejectedError(effortRejectionMessage(provider, model, applied, text))
+  }
+  const credit = outOfCreditMessage(provider, response.status, text)
+  if (credit) throw new Error(credit)
   if (response.status === 413 || /request too large|context.length|maximum context|too many tokens/i.test(text)) {
     throw new TooLargeError(`${PROVIDER_LABELS[provider]} can't take a request this large on its free tier.`)
   }
@@ -203,11 +342,32 @@ async function ollamaFetch(path: string, body: object, signal: AbortSignal): Pro
   return response
 }
 
+// An Ollama /api/chat request with the model's `think` value added when Ollama reports one for the
+// chosen level. A refusal of that value is reported as an effort problem.
+async function ollamaChat(
+  settings: Settings,
+  body: Record<string, unknown>,
+  signal: AbortSignal
+): Promise<{ response: Response; applied: AppliedEffort }> {
+  const model = settings.ollamaModel
+  const { body: withLevel, applied } = withEffort({ model, ...body }, await ollamaModelRecord(model), effortLevel(settings))
+  const response = await ollamaFetch('/api/chat', withLevel, signal)
+  if (!response.ok) {
+    const text = await response.clone().text().catch(() => '')
+    if (isEffortRejection(response.status, text, applied)) {
+      throw new EffortRejectedError(effortRejectionMessage('ollama', model, applied, text))
+    }
+  }
+  return { response, applied }
+}
+
 // ---- Attached images, in each provider's format ----
 
 // Whether the provider's configured model can look at images. Groq's default models are text-only;
 // a request with images skips such a provider and moves along the chain.
 function supportsImages(provider: Provider, settings: Settings): boolean {
+  const known = findModel(provider, modelFor(settings, provider)).capabilities.vision
+  if (known !== 'unknown') return known === 'yes'
   const model = modelFor(settings, provider).toLowerCase()
   if (provider === 'groq') return /llama-4|vision|scout|maverick/.test(model)
   if (provider === 'mistral') return /small|medium|large|pixtral|ministral/.test(model)
@@ -262,33 +422,41 @@ async function openStream(
       .map((m) =>
         m.role === 'assistant' ? { role: 'model', parts: [{ text: m.content }] } : { role: 'user', parts: geminiUserParts(m.content, m.images) }
       )
+    const level = effortLevel(settings)
+    // Each fallback model gets its own documented thinking level (or none).
+    const forModel = (m: string) => withEffort<Record<string, unknown>>({ systemInstruction: { parts: system }, contents }, findModel('gemini', m), level)
     const { response, model } = await geminiRequest(
       settings,
       (m) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:streamGenerateContent?alt=sse`,
-      { systemInstruction: { parts: system }, contents },
-      signal
+      (m: string) => forModel(m).body,
+      signal,
+      (m) => forModel(m).applied
     )
-    hooks.onAnswer?.('gemini', model)
+    hooks.onAnswer?.('gemini', model, forModel(model).applied)
     return (async function* () {
+      let usage: unknown
       for await (const line of readLines(response)) {
         const trimmed = line.trim()
         if (!trimmed.startsWith('data:')) continue
         try {
-          const parts = JSON.parse(trimmed.slice(5)).candidates?.[0]?.content?.parts ?? []
+          const chunk = JSON.parse(trimmed.slice(5))
+          if (chunk.usageMetadata) usage = chunk.usageMetadata
+          const parts = chunk.candidates?.[0]?.content?.parts ?? []
           for (const part of parts) if (typeof part.text === 'string' && !part.thought) yield part.text
         } catch {}
       }
+      geminiUsage(usage, hooks)
     })()
   }
 
   if (provider === 'ollama') {
-    const response = await ollamaFetch('/api/chat', { model: settings.ollamaModel, messages: compatWire('ollama', wire), stream: true }, signal)
+    const { response, applied } = await ollamaChat(settings, { messages: compatWire('ollama', wire), stream: true }, signal)
     if (!response.ok || !response.body) throw new Error(await describeError('Ollama', response))
-    hooks.onAnswer?.('ollama', settings.ollamaModel)
+    hooks.onAnswer?.('ollama', settings.ollamaModel, applied)
     return (async function* () {
       for await (const line of readLines(response)) {
         if (!line.trim()) continue
-        let parsed: { error?: string; message?: { content?: string }; done?: boolean }
+        let parsed: { error?: string; message?: { content?: string }; done?: boolean; prompt_eval_count?: number; eval_count?: number }
         try {
           parsed = JSON.parse(line)
         } catch {
@@ -296,23 +464,51 @@ async function openStream(
         }
         if (parsed.error) throw new Error(`Ollama error: ${parsed.error}`)
         if (parsed.message?.content) yield parsed.message.content
-        if (parsed.done) return
+        if (parsed.done) {
+          hooks.onUsage?.(parsed.prompt_eval_count, parsed.eval_count)
+          return
+        }
       }
     })()
   }
 
-  const response = await compatFetch(provider, settings, { messages: compatWire(provider, wire), stream: true }, signal)
-  hooks.onAnswer?.(provider, modelFor(settings, provider))
+  const { response, applied, model: answeredBy } = await compatFetch(
+    provider,
+    settings,
+    // OpenAI-style servers only report token usage on a stream when asked; Groq and Mistral include it anyway.
+    {
+      messages: compatWire(provider, wire),
+      stream: true,
+      ...(provider === 'openai' || provider === 'minimax' || provider === 'qwen' ? { stream_options: { include_usage: true } } : {})
+    },
+    signal
+  )
+  hooks.onAnswer?.(provider, answeredBy, applied)
+  // Qwen servers without a reasoning parser put the reasoning in the answer text; MiniMax and
+  // parser-enabled servers send it separately (reasoning_content), which is never shown.
+  const filter = provider === 'qwen' ? new ThinkingFilter() : null
   return (async function* () {
-    for await (const line of readLines(response)) {
-      const trimmed = line.trim()
-      if (!trimmed.startsWith('data:')) continue
-      const data = trimmed.slice(5).trim()
-      if (data === '[DONE]') return
-      try {
-        const delta = JSON.parse(data).choices?.[0]?.delta?.content
-        if (delta) yield delta
-      } catch {}
+    let usage: unknown
+    try {
+      for await (const line of readLines(response)) {
+        const trimmed = line.trim()
+        if (!trimmed.startsWith('data:')) continue
+        const data = trimmed.slice(5).trim()
+        if (data === '[DONE]') break
+        try {
+          const chunk = JSON.parse(data)
+          // Groq reports usage under x_groq on the last chunk; the others under usage.
+          if (chunk.usage || chunk.x_groq?.usage) usage = chunk.usage ?? chunk.x_groq.usage
+          const delta = chunk.choices?.[0]?.delta
+          if (delta?.reasoning_content) filter?.separateReasoning()
+          const text = delta?.content ? (filter ? filter.push(delta.content) : delta.content) : ''
+          if (text) yield text
+        } catch {}
+      }
+      const rest = filter?.flush()
+      if (rest) yield rest
+    } finally {
+      compatUsage(usage, hooks)
     }
   })()
 }
@@ -346,7 +542,14 @@ export interface ToolResult {
 // A provider-neutral record of the agent's conversation, so a run can move between providers.
 export type Turn =
   | { role: 'user'; text: string; images?: WireImage[] }
-  | { role: 'assistant'; text: string; calls: ToolCall[]; gemini?: { model: string; parts: Record<string, unknown>[] } }
+  | {
+      role: 'assistant'
+      text: string
+      calls: ToolCall[]
+      gemini?: { model: string; parts: Record<string, unknown>[] }
+      // The model's reasoning (never shown), sent back only to the same provider and model when it requires that.
+      reasoning?: { provider: Provider; model: string; text: string }
+    }
   // userNote: messages the user sent while the run was going, read by the model at its next step.
   | { role: 'tool'; results: ToolResult[]; userNote?: string }
 
@@ -444,14 +647,17 @@ function geminiContents(turns: Turn[], model: string): Record<string, unknown>[]
   })
 }
 
-function compatMessages(provider: Provider, system: string, turns: Turn[]): Record<string, unknown>[] {
+function compatMessages(provider: Provider, system: string, turns: Turn[], model = ''): Record<string, unknown>[] {
   const messages: Record<string, unknown>[] = [{ role: 'system', content: system }]
+  const replay = !!model && findModel(provider, model).capabilities.replayReasoning
   for (const t of turns) {
     if (t.role === 'user') messages.push(compatUserMessage(provider, t.text, t.images))
     else if (t.role === 'assistant') {
+      const reasoning = replay && t.reasoning?.provider === provider && t.reasoning.model === model ? t.reasoning.text : ''
       messages.push({
         role: 'assistant',
         content: t.text,
+        ...(reasoning ? { reasoning_content: reasoning } : {}),
         ...(t.calls.length > 0
           ? {
               tool_calls: t.calls.map((c) =>
@@ -487,19 +693,29 @@ async function callOnce(
   requireImageSupport(provider, settings, turns.some((t) => t.role === 'user' && !!t.images?.length))
 
   if (provider === 'gemini') {
+    const level = effortLevel(settings)
+    const forModel = (m: string) =>
+      withEffort<Record<string, unknown>>(
+        {
+          systemInstruction: { parts: [{ text: system }] },
+          contents: geminiContents(compact, m),
+          tools: [{ functionDeclarations: tools }]
+        },
+        findModel('gemini', m),
+        level
+      )
     const { response, model } = await geminiRequest(
       settings,
       (m) => `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`,
-      (m: string) => ({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: geminiContents(compact, m),
-        tools: [{ functionDeclarations: tools }]
-      }),
-      signal
+      (m: string) => forModel(m).body,
+      signal,
+      (m) => forModel(m).applied
     )
-    const content = (await response.json()).candidates?.[0]?.content
+    const json = await response.json()
+    const content = json.candidates?.[0]?.content
     if (!content) throw new Error('Gemini returned no answer. Try rephrasing the request.')
-    hooks.onAnswer?.('gemini', model)
+    hooks.onAnswer?.('gemini', model, forModel(model).applied)
+    geminiUsage(json.usageMetadata, hooks)
     const parts: Record<string, unknown>[] = content.parts ?? []
     return {
       role: 'assistant',
@@ -518,13 +734,18 @@ async function callOnce(
   }
 
   const toolSpecs = tools.map((t) => ({ type: 'function', function: t }))
-  let message: { content?: string | null; tool_calls?: { function: { name: string; arguments: string | Record<string, unknown> } }[] }
+  let message: {
+    content?: string | null
+    reasoning_content?: string | null
+    tool_calls?: { function: { name: string; arguments: string | Record<string, unknown> } }[]
+  }
+  let applied: AppliedEffort
+  // The model that actually answered: the chosen one, or a stand-in while it was busy.
+  let answeredBy = modelFor(settings, provider)
   if (provider === 'ollama') {
-    const response = await ollamaFetch(
-      '/api/chat',
-      { model: settings.ollamaModel, messages: compatMessages('ollama', system, compact), tools: toolSpecs, stream: false },
-      signal
-    )
+    const sent = await ollamaChat(settings, { messages: compatMessages('ollama', system, compact), tools: toolSpecs, stream: false }, signal)
+    const response = sent.response
+    applied = sent.applied
     if (!response.ok) {
       const error = await describeError('Ollama', response)
       if (/does not support tools/i.test(error)) {
@@ -534,15 +755,31 @@ async function callOnce(
       }
       throw new Error(error)
     }
-    message = (await response.json()).message ?? {}
+    const json = await response.json()
+    message = json.message ?? {}
+    hooks.onUsage?.(json.prompt_eval_count, json.eval_count)
   } else {
-    const response = await compatFetch(provider, settings, { messages: compatMessages(provider, system, compact), tools: toolSpecs }, signal)
-    message = (await response.json()).choices?.[0]?.message ?? {}
+    const sent = await compatFetch(
+      provider,
+      settings,
+      // Built per model: a model's own earlier reasoning goes back only to that model.
+      (model) => ({ messages: compatMessages(provider, system, compact, model), tools: toolSpecs }),
+      signal
+    )
+    applied = sent.applied
+    answeredBy = sent.model
+    const json = await sent.response.json()
+    message = json.choices?.[0]?.message ?? {}
+    compatUsage(json.usage, hooks)
   }
-  hooks.onAnswer?.(provider, modelFor(settings, provider))
+  hooks.onAnswer?.(provider, answeredBy, applied)
   return {
     role: 'assistant',
-    text: message.content ?? '',
+    // Reasoning stays out of the answer (it may be inline on a self-hosted Qwen server).
+    text: provider === 'qwen' ? stripThinking(message.content ?? '') : (message.content ?? ''),
+    ...(message.reasoning_content && findModel(provider, answeredBy).capabilities.replayReasoning
+      ? { reasoning: { provider, model: answeredBy, text: message.reasoning_content } }
+      : {}),
     calls: (message.tool_calls ?? []).map((c) => ({
       id: newCallId(),
       name: c.function.name,
@@ -600,6 +837,74 @@ export async function checkCompatKey(provider: 'groq' | 'mistral', key: string):
         : !/whisper|guard|orpheus|tts|distil/i.test(m.id)
     )
     .map((m: { id: string }) => m.id)
+  return { ok: true, models }
+}
+
+// MiniMax: there's no documented model-list endpoint, so a key is checked with one tiny Low-effort request.
+export async function checkMinimaxKey(key: string, model: string): Promise<CompatKeyCheck> {
+  if (!key.trim()) return { ok: false, error: 'Paste the key first.' }
+  let response: Response
+  try {
+    response = await fetch(COMPAT.minimax.url({} as Settings), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Reply with OK.' }], reasoning_effort: 'low', max_tokens: 64 }),
+      signal: AbortSignal.timeout(30_000)
+    })
+  } catch {
+    return { ok: false, error: "Couldn't reach MiniMax. Check your internet connection." }
+  }
+  if (response.status === 401 || response.status === 403) return { ok: false, error: "MiniMax says this key isn't valid. Copy it again from the MiniMax console." }
+  const credit = outOfCreditMessage('minimax', response.status, await response.clone().text().catch(() => ''))
+  if (credit) return { ok: false, error: credit }
+  if (!response.ok) return { ok: false, error: await describeError('MiniMax', response) }
+  return { ok: true, models: ['MiniMax-M3.1-Flash', 'MiniMax-M3'] }
+}
+
+// NVIDIA NIM: a tiny Low-effort request checks the key and whether the endpoint takes the effort setting.
+export async function checkNvidiaKey(key: string, model: string): Promise<CompatKeyCheck> {
+  if (!key.trim()) return { ok: false, error: 'Paste the key first.' }
+  const { body, applied } = withEffort(
+    { model, messages: [{ role: 'user', content: 'Reply with OK.' }], max_tokens: 2048 },
+    findModel('nvidia', model),
+    'low'
+  )
+  let response: Response
+  try {
+    response = await fetch(COMPAT.nvidia.url({} as Settings), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.trim()}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(90_000)
+    })
+  } catch {
+    return { ok: false, error: "Couldn't reach NVIDIA. Check your internet connection." }
+  }
+  const text = await response.clone().text().catch(() => '')
+  if (response.status === 401 || response.status === 403) return { ok: false, error: "NVIDIA says this key isn't valid, or it can't use this model." }
+  if (isEffortRejection(response.status, text, applied)) return { ok: false, error: effortRejectionMessage('nvidia', model, applied, text) }
+  if (!response.ok) return { ok: false, error: await describeError('NVIDIA', response) }
+  return { ok: true, models: [model] }
+}
+
+// A self-hosted Qwen server: vLLM and SGLang both list what they serve at /models.
+export async function checkQwenServer(settings: Settings): Promise<CompatKeyCheck> {
+  const base = qwenBase(settings)
+  if (!base) return { ok: false, error: 'Enter the server address first, e.g. http://localhost:8000/v1.' }
+  let response: Response
+  try {
+    response = await fetch(`${base}/models`, {
+      headers: settings.qwenKey ? { Authorization: `Bearer ${settings.qwenKey}` } : {},
+      signal: AbortSignal.timeout(10_000)
+    })
+  } catch {
+    return { ok: false, error: `Nothing answered at ${base}. Start the server (for example "vllm serve Qwen/Qwen3.8-27B") and check the address.` }
+  }
+  if (response.status === 401 || response.status === 403) return { ok: false, error: 'The server refused the key.' }
+  if (!response.ok) return { ok: false, error: await describeError('Qwen server', response) }
+  const data = await response.json().catch(() => ({}))
+  const models: string[] = (data.data ?? []).map((m: { id: string }) => m.id)
+  if (models.length === 0) return { ok: false, error: 'The server answered but lists no models.' }
   return { ok: true, models }
 }
 

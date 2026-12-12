@@ -44,6 +44,25 @@ export function FileIcon(): JSX.Element {
   )
 }
 
+// A page with a copy mark: copy this page's content.
+export function ScrapeIcon(): JSX.Element {
+  return (
+    <svg {...common} width={14} height={14}>
+      <rect x="5.5" y="5.5" width="8" height="8.5" rx="1.5" />
+      <path d="M3.5 10.5h-.5A1.5 1.5 0 0 1 1.5 9V3A1.5 1.5 0 0 1 3 1.5h5A1.5 1.5 0 0 1 9.5 3v.5" />
+      <path d="M7.8 8.3h3.4M7.8 10.6h3.4" />
+    </svg>
+  )
+}
+
+export function CheckIcon(): JSX.Element {
+  return (
+    <svg {...common} width={14} height={14}>
+      <path d="M3 8.5 6.5 12 13 4.5" />
+    </svg>
+  )
+}
+
 export function SettingsIcon(): JSX.Element {
   return (
     <svg {...common}>

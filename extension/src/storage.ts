@@ -4,9 +4,30 @@ const SETTINGS_KEY = 'settings'
 const CONVERSATIONS_KEY = 'conversations'
 const MAX_CONVERSATIONS = 100
 
+const SEED_KEY = 'localSeedApplied'
+
 export async function loadSettings(): Promise<Settings> {
-  const stored = await chrome.storage.local.get(SETTINGS_KEY)
-  return { ...DEFAULT_SETTINGS, ...(stored[SETTINGS_KEY] as Partial<Settings> | undefined) }
+  const stored = await chrome.storage.local.get([SETTINGS_KEY, SEED_KEY])
+  let settings: Settings = { ...DEFAULT_SETTINGS, ...(stored[SETTINGS_KEY] as Partial<Settings> | undefined) }
+  // One-time switch of the main model to Kimi K3.1 Pro on NVIDIA NIM. Applied once, so choosing
+  // another provider in Settings afterwards sticks.
+  if (settings.mainModelSwitch !== 'kimi-k3.1-pro') {
+    settings = { ...settings, provider: 'nvidia', nvidiaModel: 'moonshotai/kimi-k3.1-pro', modelMode: 'manual', mainModelSwitch: 'kimi-k3.1-pro' }
+    await chrome.storage.local.set({ [SETTINGS_KEY]: settings })
+  }
+  // Keys from a local seed file are applied once per key, so a later change in Settings sticks.
+  const seed = __LOCAL_SEED__
+  const seedId = [seed.minimaxKey, seed.nvidiaKey].filter(Boolean).map((k) => k!.slice(-8)).join('|')
+  if (seedId && stored[SEED_KEY] !== seedId) {
+    settings = {
+      ...settings,
+      ...(seed.minimaxKey ? { minimaxKey: seed.minimaxKey } : {}),
+      ...(seed.nvidiaKey ? { nvidiaKey: seed.nvidiaKey } : {}),
+      ...(seed.provider === 'nvidia' || seed.provider === 'minimax' ? { provider: seed.provider, providerChosen: true } : {})
+    }
+    await chrome.storage.local.set({ [SETTINGS_KEY]: settings, [SEED_KEY]: seedId })
+  }
+  return settings
 }
 
 export async function saveSettings(settings: Settings): Promise<void> {

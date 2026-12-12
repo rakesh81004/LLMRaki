@@ -4,6 +4,7 @@ import { notify, playSound } from './alerts'
 import { versionLabel } from './updates'
 import { AutoApproveSection, MemorySection, ProfileSection, SkillsSection } from './AgentSettings'
 import AutomationsSection from './AutomationsSection'
+import { MinimaxSection, NvidiaSection, QwenSection } from './ProviderSections'
 import type { AutomationInfo } from './automations'
 import { listOllamaModels, PROVIDER_LABELS } from './providers'
 import { hasPageAccess, requestPageAccess } from './pageContext'
@@ -122,6 +123,10 @@ export default function SettingsView({ settings, onSave, onClose, automations, o
       {(draft.provider === 'gemini' || draft.provider === 'groq' || draft.provider === 'mistral') && (
         <KeySection key={draft.provider} provider={draft.provider} draft={draft} update={update} />
       )}
+
+      {draft.provider === 'nvidia' && <NvidiaSection draft={draft} update={update} />}
+      {draft.provider === 'minimax' && <MinimaxSection draft={draft} update={update} />}
+      {draft.provider === 'qwen' && <QwenSection draft={draft} update={update} />}
 
       {draft.provider === 'ollama' && (
         <label className="field">

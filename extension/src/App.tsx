@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Markdown from './Markdown'
-import { HistoryIcon, PaperclipIcon, PinIcon, PlusIcon, SettingsIcon } from './Icons'
+import { CheckIcon, HistoryIcon, PaperclipIcon, PinIcon, PlusIcon, ScrapeIcon, SettingsIcon } from './Icons'
+import { copyToClipboard, scrapeActiveTab } from './scrape'
 import { PendingChips, SentAttachments, type PendingFile } from './AttachmentChips'
 import { ACCEPT, MAX_FILES, readAttachment } from './attachments'
 import { restartExtension, updateWaiting } from './updates'
@@ -14,8 +15,11 @@ import { runAgent, undoFill } from './agent'
 import { pinnedHistory, pinnedMemory, uploadableFiles, withoutFileBytes } from './pinned'
 import GeminiSetup from './GeminiSetup'
 import { APPROVAL_PREFIX, clearApprovalNotification, notify, plainText, playSound, type AlertKind } from './alerts'
-import { activeModel, listOllamaModels, PROVIDER_LABELS } from './providers'
+import { activeModel, listOllamaModels, PROVIDER_LABELS, withProviderModel } from './providers'
 import { providerChain, streamChat, type RateLimitHooks } from './llm'
+import { effectivePrefs, planRun, type RunPlan } from './modelRouting'
+import { EffortNotice, ModelPicker, TraceDetails } from './ModelPicker'
+import { recordCall, recordUsage } from '../../shared/modelCatalog'
 import type { LimitReason } from './limits'
 import {
   getTargetTab,
@@ -25,7 +29,7 @@ import {
 } from './pageContext'
 import type { TabTarget } from './pageContext'
 import { deleteConversation, loadConversations, loadSettings, saveConversation, saveSettings } from './storage'
-import type { AgentStep, Attachment, ChatMessage, Conversation, Mode, PageContext, Settings } from './types'
+import type { AgentStep, AiPrefs, Attachment, ChatMessage, Conversation, Mode, PageContext, Settings } from './types'
 
 type View = 'chat' | 'history' | 'settings' | 'setup' | 'backups'
 
@@ -127,6 +131,9 @@ export default function App(): JSX.Element {
   const [attachPage, setAttachPage] = useState(false)
   const [activeTab, setActiveTab] = useState<TabTarget | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // "Scrape content": idle → working → done (a short confirmation), with what was copied.
+  const [scrape, setScrape] = useState<{ state: 'idle' | 'working' | 'done'; info?: string }>({ state: 'idle' })
+  const scrapeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [streaming, setStreaming] = useState(false)
 
   const abortRef = useRef<AbortController | null>(null)
@@ -161,7 +168,9 @@ export default function App(): JSX.Element {
       else if (
         (s.provider === 'openai' && !s.openaiKey) ||
         (s.provider === 'groq' && !s.groqKey) ||
-        (s.provider === 'mistral' && !s.mistralKey)
+        (s.provider === 'mistral' && !s.mistralKey) ||
+        (s.provider === 'minimax' && !s.minimaxKey) ||
+        (s.provider === 'nvidia' && !s.nvidiaKey)
       ) {
         setView('settings')
       }
@@ -246,6 +255,35 @@ export default function App(): JSX.Element {
   const togglePageAttach = (): void => {
     if (attachPage) setAttachPage(false)
     else enablePageAttach()
+  }
+
+  // Copies the whole active tab — its text, links and structure, as Markdown — to the clipboard.
+  const scrapePage = (): void => {
+    if (scrape.state === 'working') return
+    if (scrapeTimerRef.current) clearTimeout(scrapeTimerRef.current)
+    setScrape({ state: 'working' })
+    // Asked inside the click so Chrome shows its permission prompt the first time.
+    void requestPageAccess().then(async (granted) => {
+      if (!granted) {
+        setScrape({ state: 'idle' })
+        setNotice('Scraping needs permission to read pages, so nothing was copied.')
+        return
+      }
+      try {
+        const result = await scrapeActiveTab()
+        await copyToClipboard(result.markdown)
+        setNotice(null)
+        const frames = result.frames > 1 ? ` (+${result.frames - 1} embedded frame${result.frames === 2 ? '' : 's'})` : ''
+        setScrape({
+          state: 'done',
+          info: `Copied “${result.title}”${frames} — ${result.chars.toLocaleString()} characters and ${result.links.toLocaleString()} link${result.links === 1 ? '' : 's'}.`
+        })
+        scrapeTimerRef.current = setTimeout(() => setScrape({ state: 'idle' }), 5000)
+      } catch (err) {
+        setScrape({ state: 'idle' })
+        setNotice(`Couldn't scrape this page. ${err instanceof Error ? err.message : String(err)}`)
+      }
+    })
   }
 
   // Sound and a system notification, each as the user has set them in Settings.
@@ -418,6 +456,9 @@ export default function App(): JSX.Element {
       const steps: AgentStep[] = []
 
       let note: string | undefined
+      // Which model and effort level this message runs with; set just before the first request.
+      let plan: RunPlan | null = null
+      const traceNow = (): Partial<ChatMessage> => (plan ? { trace: { ...plan.trace } } : {})
       const show = (content: string, error = false): void => {
         setWaitUntil(null)
         setConversation((c) =>
@@ -431,7 +472,8 @@ export default function App(): JSX.Element {
                     content,
                     ...(steps.length ? { steps: [...steps] } : {}),
                     ...(error ? { error } : {}),
-                    ...(note ? { note } : {})
+                    ...(note ? { note } : {}),
+                    ...traceNow()
                   }
                 ]
               }
@@ -445,21 +487,34 @@ export default function App(): JSX.Element {
           setWaitReason(reason)
           setWaitUntil(Date.now() + seconds * 1000)
         },
-        onAnswer: (provider, model) => {
-          if (provider === settings.provider && model === activeModel(settings)) return
-          backups.add(provider === settings.provider ? model : `${PROVIDER_LABELS[provider]} (${model})`)
-          note = `Answered by ${[...backups].join(', ')} — ${activeModel(settings)} was busy or at its free limit.`
+        onAnswer: (provider, model, effort) => {
+          if (plan) recordCall(plan.trace, provider, model, effort)
+          const planned = plan?.settings ?? settings
+          if (provider === planned.provider && model === activeModel(planned)) return
+          backups.add(provider === planned.provider ? model : `${PROVIDER_LABELS[provider]} (${model})`)
+          note = `Answered by ${[...backups].join(', ')} — ${activeModel(planned)} was busy or at its free limit.`
+        },
+        onUsage: (input, output) => {
+          if (plan) recordUsage(plan.trace, input, output)
         }
       }
+      const startedAt = Date.now()
 
       try {
+        plan = await planRun(settings, conversation.ai, {
+          text: task,
+          imageCount: [...ready, ...extra].filter((a) => a.kind === 'image').length,
+          contextChars: (page?.text.length ?? 0) + [...ready, ...extra].reduce((n, a) => n + (a.text?.length ?? 0), 0),
+          usesTools: mode !== 'ask'
+        })
+        const runSettings = plan.settings
         if (mode === 'ask') {
-          for await (const chunk of streamChat(settings, modelHistory, controller.signal, rateLimit)) {
+          for await (const chunk of streamChat(runSettings, modelHistory, controller.signal, rateLimit)) {
             reply += chunk
             show(reply)
           }
         } else {
-          const result = await runAgent(settings, mode, modelHistory, tabId!, controller.signal, {
+          const result = await runAgent(runSettings, mode, modelHistory, tabId!, controller.signal, {
             onStep: (step) => {
               const i = steps.findIndex((s) => s.id === step.id)
               if (i === -1) steps.push(step)
@@ -536,6 +591,12 @@ export default function App(): JSX.Element {
       } finally {
         abortRef.current = null
         setWaitUntil(null)
+        if (plan) {
+          plan.trace.latencyMs = Date.now() - startedAt
+          plan.trace.status = controller.signal.aborted ? 'cancelled' : failed ? 'error' : 'success'
+          if (failed) plan.trace.error = errorText
+          if (failed) show(errorText, true)
+        }
       }
 
       // Stopped or failed: hold the queue rather than firing the next message into the same problem.
@@ -569,8 +630,8 @@ export default function App(): JSX.Element {
       // A failed turn stays on screen but only its completed page actions are saved — the history
       // shouldn't fill with error text, yet later turns still need to know what was changed.
       const saved: ChatMessage = failed
-        ? { ...pending, content: '', steps: [...steps] }
-        : { ...pending, content: reply, ...(steps.length ? { steps: [...steps] } : {}), ...(note ? { note } : {}) }
+        ? { ...pending, content: '', steps: [...steps], ...traceNow() }
+        : { ...pending, content: reply, ...(steps.length ? { steps: [...steps] } : {}), ...(note ? { note } : {}), ...traceNow() }
       const keep = !failed || steps.length > 0
       const toSave: Conversation = {
         ...base,
@@ -798,6 +859,23 @@ export default function App(): JSX.Element {
     setConversations(await saveConversation(next))
   }
 
+  // The model/effort picker: the choice belongs to this chat, and also becomes the default for new chats.
+  const changeAi = async (ai: AiPrefs): Promise<void> => {
+    if (!settings) return
+    const nextSettings: Settings = {
+      ...(ai.mode === 'manual' && ai.provider && ai.model ? withProviderModel(settings, ai.provider, ai.model) : settings),
+      modelMode: ai.mode,
+      effort: ai.effort,
+      // Choosing a provider here counts as choosing it in Settings.
+      ...(ai.mode === 'manual' && ai.provider ? { providerChosen: true } : {})
+    }
+    setSettings(nextSettings)
+    void saveSettings(nextSettings)
+    const next: Conversation = { ...conversation, ai }
+    setConversation(next)
+    if (next.messages.length > 0) setConversations(await saveConversation(withoutFileBytes(next)))
+  }
+
   const changeMode = (mode: Mode): void => {
     if (!settings || mode === settings.mode) return
     const apply = (): void => {
@@ -930,6 +1008,18 @@ export default function App(): JSX.Element {
         <span className="topbar-title" title={conversation.title}>
           {conversation.pinned ? `📌 ${conversation.title}` : empty ? 'LLMRaki' : conversation.title}
         </span>
+        <button
+          className={`scrape-button${scrape.state === 'done' ? ' done' : ''}`}
+          title="Scrape content — copy all the text, links and content of the page in this tab to the clipboard"
+          aria-label="Scrape content: copy this page's text and links to the clipboard"
+          disabled={scrape.state === 'working'}
+          onClick={scrapePage}
+        >
+          {scrape.state === 'done' ? <CheckIcon /> : <ScrapeIcon />}
+          <span className="scrape-label">
+            {scrape.state === 'working' ? 'Scraping…' : scrape.state === 'done' ? 'Copied' : 'Scrape content'}
+          </span>
+        </button>
         <button
           className={`icon-button${conversation.pinned ? ' active' : ''}`}
           title={conversation.pinned ? 'Unpin this chat' : 'Pin this chat — everything you share in it is remembered and used every time'}
@@ -1067,6 +1157,7 @@ export default function App(): JSX.Element {
                 </div>
               )}
               {m.note && <div className="message-note">{m.note}</div>}
+              {m.trace && <TraceDetails trace={m.trace} />}
             </div>
           ))
         )}
@@ -1097,6 +1188,12 @@ export default function App(): JSX.Element {
           <button className="primary-button small" onClick={restartExtension}>
             Restart to update
           </button>
+        </div>
+      )}
+
+      {scrape.state === 'done' && scrape.info && (
+        <div className="scrape-toast" role="status">
+          {scrape.info}
         </div>
       )}
 
@@ -1185,6 +1282,7 @@ export default function App(): JSX.Element {
             e.target.value = ''
           }}
         />
+        <EffortNotice prefs={effectivePrefs(settings, conversation.ai)} />
         <div className="composer-bar">
           <button
             className="icon-button attach-button"
@@ -1224,9 +1322,13 @@ export default function App(): JSX.Element {
               <span className="attach-label">Page</span>
             </button>
           )}
-          <button className="model-label" title="Change provider or model" onClick={() => setView('settings')}>
-            {PROVIDER_LABELS[settings.provider]} · {activeModel(settings)}
-          </button>
+          <ModelPicker
+            settings={settings}
+            prefs={effectivePrefs(settings, conversation.ai)}
+            disabled={streaming}
+            onChange={(ai) => void changeAi(ai)}
+            onManage={() => setView('settings')}
+          />
           {streaming ? (
             <>
               {(input.trim() || files.some((f) => f.status === 'ready')) && (

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import CompatProviderSettings from './CompatProviderSettings'
 import { CheckIcon, CopyIcon, EyeIcon, EyeOffIcon } from './Icons'
 
 interface GeminiModelInfo {
@@ -45,7 +46,7 @@ const STATUS_COLOR: Record<GeminiAvailabilityStatus, string> = {
   error: 'var(--danger)'
 }
 
-type Provider = 'openai' | 'ollama' | 'gemini'
+type Provider = 'openai' | 'ollama' | 'gemini' | 'minimax' | 'qwen' | 'nvidia'
 
 const MASKED_KEY_DISPLAY = '•'.repeat(28)
 
@@ -262,9 +263,12 @@ export default function SettingsPanel(): JSX.Element {
         <div className="settings-field">
           <label>AI Provider</label>
           <select value={provider} onChange={(e) => handleProviderChange(e.target.value as Provider)}>
+            <option value="nvidia">NVIDIA NIM — Kimi K3.1 Pro and other open models (free key)</option>
             <option value="openai">OpenAI (paid, needs API key)</option>
             <option value="gemini">Google Gemini (free tier available, needs API key)</option>
             <option value="ollama">Ollama (free, runs locally)</option>
+            <option value="minimax">MiniMax (needs API key)</option>
+            <option value="qwen">Qwen3.8-27B (your own server)</option>
           </select>
         </div>
 
@@ -433,6 +437,10 @@ export default function SettingsPanel(): JSX.Element {
               </div>
             )}
           </>
+        )}
+
+        {(provider === 'minimax' || provider === 'qwen' || provider === 'nvidia') && (
+          <CompatProviderSettings key={provider} provider={provider} RevealableApiKey={RevealableApiKey} />
         )}
 
         {provider === 'ollama' && (

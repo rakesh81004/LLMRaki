@@ -24,6 +24,8 @@ import toolbarStripImage from '../assets/toolbar-strip.jpg'
 import appLogo from '../assets/app-logo.png'
 import DiffLinesView from './DiffLinesView'
 import { diffLines, opsToDiffLines, diffStats } from '../lineDiff'
+import { EffortNotice, ModelEffortControls, TraceDetails, type ModelChoice } from './ModelEffortControls'
+import type { EffortPreference, ModelExecutionTrace } from '../../../../shared/modelCatalog'
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024
 
@@ -115,6 +117,8 @@ interface DisplayMessage extends ChatMessage {
   permissionRequests?: DisplayPermissionRequest[]
   autoRuns?: CommandAutoRunEvent[]
   mode?: AgentMode
+  // Which model and effort setting were asked for, and which actually answered.
+  trace?: ModelExecutionTrace
 }
 
 const MODE_RGB: Record<AgentMode, string> = {
@@ -155,7 +159,9 @@ interface ConversationSummary {
   updatedAt: number
 }
 
-type Provider = 'openai' | 'ollama' | 'gemini'
+type Provider = 'openai' | 'ollama' | 'gemini' | 'minimax' | 'qwen' | 'nvidia'
+// Providers the coding agent (Edit/Auto, project search) can run on.
+const AGENT_PROVIDERS: Provider[] = ['nvidia', 'gemini', 'openai', 'minimax', 'qwen']
 
 function makeId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -341,6 +347,15 @@ export default function ChatPanel({
   const [hasGeminiKey, setHasGeminiKey] = useState<boolean | null>(null)
   const [ollamaModel, setOllamaModel] = useState('llama3.2')
   const [geminiModel, setGeminiModel] = useState('gemini-3.6-flash')
+  const [openaiModel, setOpenaiModel] = useState('gpt-4o-mini')
+  const [minimaxModel, setMinimaxModel] = useState('MiniMax-M3.1-Flash')
+  const [qwenModel, setQwenModel] = useState('Qwen/Qwen3.8-27B')
+  const [hasMinimaxKey, setHasMinimaxKey] = useState(false)
+  const [nvidiaModel, setNvidiaModel] = useState('moonshotai/kimi-k3.1-pro')
+  const [hasNvidiaKey, setHasNvidiaKey] = useState(false)
+  // How to stop the request in flight — depends on which provider it went to.
+  const cancelRef = useRef<(() => void) | null>(null)
+  const [effort, setEffort] = useState<EffortPreference>('medium')
   const [modelSwitchNotice, setModelSwitchNotice] = useState<string | null>(null)
   const [elapsedSeconds, setElapsedSeconds] = useState(0)
   const [rateLimitWait, setRateLimitWait] = useState<number | null>(null)
@@ -358,7 +373,64 @@ export default function ChatPanel({
     window.api.settings.getOllamaModel().then(setOllamaModel)
     window.api.settings.hasGeminiKey().then(setHasGeminiKey)
     window.api.settings.getGeminiModel().then(setGeminiModel)
+    window.api.settings.getModel().then(setOpenaiModel)
+    window.api.settings.getEffort().then(setEffort)
+    window.api.settings.getCompatConfig('minimax').then((c) => {
+      setMinimaxModel(c.model)
+      setHasMinimaxKey(c.hasKey)
+    })
+    window.api.settings.getCompatConfig('qwen').then((c) => setQwenModel(c.model))
+    window.api.settings.getCompatConfig('nvidia').then((c) => {
+      setNvidiaModel(c.model)
+      setHasNvidiaKey(c.hasKey)
+    })
   }, [])
+
+  const modelChoice: ModelChoice = {
+    provider,
+    model:
+      provider === 'gemini'
+        ? geminiModel
+        : provider === 'ollama'
+          ? ollamaModel
+          : provider === 'minimax'
+            ? minimaxModel
+            : provider === 'qwen'
+              ? qwenModel
+              : provider === 'nvidia'
+                ? nvidiaModel
+                : openaiModel
+  }
+
+  // Picking a model here changes the app-wide provider and model, the same as in Settings.
+  async function chooseModel(choice: ModelChoice): Promise<void> {
+    if (choice.provider === 'gemini') {
+      await window.api.settings.setGeminiModel(choice.model)
+      setGeminiModel(choice.model)
+    } else if (choice.provider === 'ollama') {
+      await window.api.settings.setOllamaModel(choice.model)
+      setOllamaModel(choice.model)
+    } else if (choice.provider === 'minimax') {
+      await window.api.settings.setCompatConfig('minimax', { model: choice.model })
+      setMinimaxModel(choice.model)
+    } else if (choice.provider === 'qwen') {
+      await window.api.settings.setCompatConfig('qwen', { model: choice.model })
+      setQwenModel(choice.model)
+    } else if (choice.provider === 'nvidia') {
+      await window.api.settings.setCompatConfig('nvidia', { model: choice.model })
+      setNvidiaModel(choice.model)
+    } else {
+      await window.api.settings.setModel(choice.model)
+      setOpenaiModel(choice.model)
+    }
+    await window.api.settings.setProvider(choice.provider)
+    setProvider(choice.provider)
+  }
+
+  function chooseEffort(next: EffortPreference): void {
+    setEffort(next)
+    void window.api.settings.setEffort(next)
+  }
 
   useEffect(() => {
     if (forceIncludeSignal > 0) setIncludeFile(true)
@@ -369,7 +441,7 @@ export default function ChatPanel({
   }, [agentMode])
 
   useEffect(() => {
-    if (agentMode !== 'ask' && (provider !== 'gemini' || !rootFolder)) {
+    if (agentMode !== 'ask' && (!AGENT_PROVIDERS.includes(provider) || !rootFolder)) {
       setAgentMode('ask')
     }
   }, [provider, rootFolder, agentMode])
@@ -509,7 +581,7 @@ export default function ChatPanel({
     setPendingImages([])
     setModelSwitchNotice(null)
 
-    const useAgentLoop = currentProvider === 'gemini' && !!rootFolder && (searchCodebase || agentMode !== 'ask')
+    const useAgentLoop = AGENT_PROVIDERS.includes(currentProvider) && !!rootFolder && (searchCodebase || agentMode !== 'ask')
 
     const contextBlocks: string[] = []
     const contextFiles: ContextFileRef[] = []
@@ -587,6 +659,20 @@ export default function ChatPanel({
     const requestId = makeId()
     requestIdRef.current = requestId
     cancelledRef.current = false
+
+    const offTrace = window.api.ai.onTrace(requestId, (trace) => {
+      offTrace()
+      setMessages((prev) => {
+        const copy = [...prev]
+        for (let i = copy.length - 1; i >= 0; i--) {
+          if (copy[i].role === 'assistant') {
+            copy[i] = { ...copy[i], trace }
+            break
+          }
+        }
+        return copy
+      })
+    })
 
     const offChunk = window.api.ai.onChunk(requestId, (chunk) => {
       setRateLimitWait(null)
@@ -707,32 +793,45 @@ export default function ChatPanel({
       offCommandAutoRun()
     }
 
+    // The effort preference rides along with each request; the main process maps it per model.
+    const options = { effort }
     if (currentProvider === 'ollama') {
+      cancelRef.current = () => void window.api.ollama.cancel(requestId)
       const model = await window.api.settings.getOllamaModel()
-      await window.api.ollama.sendMessage(requestId, model, nextMessagesForApi)
+      await window.api.ollama.sendMessage(requestId, model, nextMessagesForApi, options)
+    } else if (
+      currentProvider === 'minimax' ||
+      currentProvider === 'qwen' ||
+      currentProvider === 'nvidia' ||
+      (currentProvider === 'openai' && useAgentLoop)
+    ) {
+      cancelRef.current = () => void window.api.compat.cancel(requestId)
+      await window.api.compat.sendMessage(
+        requestId,
+        currentProvider,
+        nextMessagesForApi,
+        useAgentLoop ? rootFolder : null,
+        agentMode,
+        options
+      )
     } else if (currentProvider === 'gemini') {
+      cancelRef.current = () => void window.api.gemini.cancel(requestId)
       await window.api.gemini.sendMessage(
         requestId,
         nextMessagesForApi,
         useAgentLoop ? rootFolder : null,
-        agentMode
+        agentMode,
+        options
       )
     } else {
-      await window.api.ai.sendMessage(requestId, nextMessagesForApi)
+      cancelRef.current = () => void window.api.ai.cancel(requestId)
+      await window.api.ai.sendMessage(requestId, nextMessagesForApi, options)
     }
   }
 
   function handleCancel(): void {
     cancelledRef.current = true
-    if (requestIdRef.current) {
-      if (provider === 'ollama') {
-        window.api.ollama.cancel(requestIdRef.current)
-      } else if (provider === 'gemini') {
-        window.api.gemini.cancel(requestIdRef.current)
-      } else {
-        window.api.ai.cancel(requestIdRef.current)
-      }
-    }
+    if (requestIdRef.current) cancelRef.current?.()
     setStreaming(false)
     setRateLimitWait(null)
   }
@@ -1111,6 +1210,7 @@ export default function ChatPanel({
                   <CopyButton text={m.displayContent ?? m.content} />
                 </div>
               )}
+              {m.role === 'assistant' && m.trace && <TraceDetails trace={m.trace} />}
             </div>
           )
         })}
@@ -1167,7 +1267,7 @@ export default function ChatPanel({
 
         {rateLimitWait !== null ? (
           <div className="chat-status-line rate-limit-pulse" style={{ color: '#e0a030' }}>
-            ⏳ Rate limit reached — waiting {rateLimitWait}s for it to reset, then retrying automatically…
+            ⏳ The model is busy or at its rate limit — waiting {rateLimitWait}s, then trying again automatically…
           </div>
         ) : (
           (searching || (streaming && !elapsedSeconds)) && (
@@ -1177,6 +1277,7 @@ export default function ChatPanel({
           )
         )}
 
+        <EffortNotice choice={modelChoice} />
         <div
           className="chat-toolbar chat-toolbar-strip"
           style={{
@@ -1186,7 +1287,7 @@ export default function ChatPanel({
           <div className="chat-toolbar-group">
             <div className="agent-mode-row">
               {(['ask', 'edit', 'auto'] as AgentMode[]).map((m) => {
-                const disabled = m !== 'ask' && (provider !== 'gemini' || !rootFolder)
+                const disabled = m !== 'ask' && (!AGENT_PROVIDERS.includes(provider) || !rootFolder)
                 return (
                   <button
                     key={m}
@@ -1194,7 +1295,7 @@ export default function ChatPanel({
                     disabled={disabled}
                     title={
                       disabled
-                        ? 'Edit and Auto mode need Gemini with a project folder open'
+                        ? 'Edit and Auto mode need a project folder open, with NVIDIA NIM, Gemini, OpenAI, MiniMax or Qwen'
                         : m === 'ask'
                           ? 'Ask: read-only, no file or terminal changes'
                           : m === 'edit'
@@ -1239,11 +1340,18 @@ export default function ChatPanel({
                 <ClockIcon /> {elapsedSeconds}s
               </span>
             )}
-            <button className="chat-model-pill" onClick={onOpenSettings} title="Change AI provider or model">
-              {provider === 'ollama' && `Ollama · ${ollamaModel}`}
-              {provider === 'gemini' && `Gemini · ${geminiModel}`}
-              {provider === 'openai' && 'OpenAI'}
-            </button>
+            <ModelEffortControls
+              choice={modelChoice}
+              effort={effort}
+              hasOpenAiKey={!!hasApiKey}
+              hasGeminiKey={!!hasGeminiKey}
+              hasMinimaxKey={hasMinimaxKey}
+              hasNvidiaKey={hasNvidiaKey}
+              disabled={streaming}
+              onChoose={(c) => void chooseModel(c)}
+              onEffort={chooseEffort}
+              onManage={onOpenSettings}
+            />
             {streaming ? (
               <button className="chat-send-btn stop" onClick={handleCancel} title="Stop">
                 <StopIcon />
