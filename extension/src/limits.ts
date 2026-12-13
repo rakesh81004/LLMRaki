@@ -1,4 +1,5 @@
 import type { AppliedEffort } from '../../shared/modelCatalog'
+import type { Findings } from './privacy'
 import type { Provider } from './types'
 
 // Why a provider can't take requests for now: its free quota is used up ('rate'), or its servers are
@@ -33,6 +34,9 @@ export interface RateLimitHooks {
   onAnswer?: (provider: Provider, model: string, effort?: AppliedEffort) => void
   // Token counts for one model call, when the provider reports them.
   onUsage?: (inputTokens?: number, outputTokens?: number) => void
+  // Called when the privacy filter took sensitive data out of a request, with what it took out.
+  // Each item is reported once per run, however many requests it would have been part of.
+  onProtect?: (found: Findings) => void
 }
 
 // Server-side trouble that usually clears up within seconds: worth retrying, not reporting.

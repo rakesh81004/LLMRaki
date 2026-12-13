@@ -1,4 +1,5 @@
 import { friendlyScriptError } from './pageContext'
+import { SENSITIVE_FIELD_SOURCE } from './privacy'
 
 // Page actions for Edit and Auto mode. Each *InPage function is injected into the tab with
 // chrome.scripting.executeScript, so it must be fully self-contained: no imports, no closures
@@ -14,7 +15,8 @@ export interface PageElement {
   options?: string[]
   disabled?: boolean
   required?: boolean
-  // Password and payment fields: listed so the model knows they exist, but never filled by it.
+  // Password, payment, PIN, one-time-code, ID and account-number fields: listed so the model knows
+  // they exist, but their value is never read out and the model never fills them.
   protected?: boolean
 }
 
@@ -43,7 +45,9 @@ export interface ClickInfo {
   submits?: boolean
 }
 
-function snapshotInPage(maxText: number, maxElements: number): PageSnapshot {
+// `sensitiveFields` is privacy.ts's SENSITIVE_FIELD_SOURCE, passed in as text because these
+// functions can't import anything.
+function snapshotInPage(maxText: number, maxElements: number, sensitiveFields: string): PageSnapshot {
   const clean = (s: string | null | undefined, max = 80): string =>
     (s ?? '').replace(/\s+/g, ' ').trim().slice(0, max)
 
@@ -54,17 +58,30 @@ function snapshotInPage(maxText: number, maxElements: number): PageSnapshot {
     return style.visibility !== 'hidden' && style.display !== 'none'
   }
 
-  const isProtected = (el: Element): boolean => {
-    if (!(el instanceof HTMLInputElement)) return false
-    const auto = (el.autocomplete || '').toLowerCase()
-    return el.type === 'password' || auto.startsWith('cc-') || /current-password|new-password|one-time-code/.test(auto)
-  }
-
   // A <label> that wraps its control would otherwise include the control's own text (every option of a dropdown).
   const labelText = (label: Element): string => {
     const copy = label.cloneNode(true) as Element
     copy.querySelectorAll('select, input, textarea').forEach((n) => n.remove())
     return copy.textContent ?? ''
+  }
+
+  // Passwords and card details by type or autocomplete; PINs, one-time codes, ID and account
+  // numbers and secrets by the field's name, id, label or placeholder (the same test as privacy.ts).
+  const sensitive = new RegExp(sensitiveFields)
+  const isProtected = (el: Element): boolean => {
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) return false
+    if (el instanceof HTMLInputElement && /^(checkbox|radio|file|submit|button|reset|image|hidden)$/.test(el.type)) return false
+    const auto = (el.getAttribute('autocomplete') || '').toLowerCase()
+    if ((el instanceof HTMLInputElement && el.type === 'password') || auto.startsWith('cc-') || /current-password|new-password|one-time-code/.test(auto)) {
+      return true
+    }
+    const words = [el.name, el.id, auto, el.getAttribute('aria-label'), el.placeholder, el.labels?.[0] ? labelText(el.labels[0]) : '']
+      .filter(Boolean)
+      .join(' ')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/[_\-.[\]:]+/g, ' ')
+      .toLowerCase()
+    return sensitive.test(words)
   }
 
   const labelOf = (el: Element): string => {
@@ -145,7 +162,7 @@ function snapshotInPage(maxText: number, maxElements: number): PageSnapshot {
         if (el.type === 'checkbox' || el.type === 'radio') entry.checked = el.checked
         else entry.value = isProtected(el) ? undefined : clean(el.value, 120)
       } else if (el instanceof HTMLTextAreaElement) {
-        entry.value = clean(el.value, 120)
+        entry.value = isProtected(el) ? undefined : clean(el.value, 120)
       } else if (el instanceof HTMLSelectElement) {
         entry.value = clean(el.selectedOptions[0]?.text)
         entry.options = Array.from(el.options)
@@ -178,7 +195,7 @@ function snapshotInPage(maxText: number, maxElements: number): PageSnapshot {
   }
 }
 
-function fillInPage(ref: string, value: string): FillResult {
+function fillInPage(ref: string, value: string, sensitiveFields: string): FillResult {
   const el = document.querySelector(`[data-llmraki-ref="${CSS.escape(ref)}"]`) as HTMLElement | null
   if (!el) return { ok: false, error: `Element ${ref} isn't on the page any more. Call read_page again.` }
 
@@ -192,10 +209,28 @@ function fillInPage(ref: string, value: string): FillResult {
   const label = (el.getAttribute('aria-label') || labelText.trim() ||
     el.getAttribute('placeholder') || el.getAttribute('name') || el.tagName.toLowerCase()).replace(/\s+/g, ' ').trim().slice(0, 60)
 
-  if (el instanceof HTMLInputElement) {
-    const auto = (el.autocomplete || '').toLowerCase()
-    if (el.type === 'password' || auto.startsWith('cc-') || /current-password|new-password|one-time-code/.test(auto)) {
-      return { ok: false, blocked: true, label, error: 'Password and payment fields are filled in by the user, never by the assistant.' }
+  // The same test snapshotInPage uses to mark a field "protected".
+  if ((el instanceof HTMLInputElement && !/^(checkbox|radio|file|submit|button|reset|image|hidden)$/.test(el.type)) || el instanceof HTMLTextAreaElement) {
+    const field = el as HTMLInputElement | HTMLTextAreaElement
+    const auto = (field.getAttribute('autocomplete') || '').toLowerCase()
+    const words = [field.name, field.id, auto, field.getAttribute('aria-label'), field.placeholder, labelText]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/([a-z])([A-Z])/g, '$1 $2')
+      .replace(/[_\-.[\]:]+/g, ' ')
+      .toLowerCase()
+    if (
+      (field instanceof HTMLInputElement && field.type === 'password') ||
+      auto.startsWith('cc-') ||
+      /current-password|new-password|one-time-code/.test(auto) ||
+      new RegExp(sensitiveFields).test(words)
+    ) {
+      return {
+        ok: false,
+        blocked: true,
+        label,
+        error: 'Password, payment and other private fields (PIN, one-time code, ID or account number) are filled in by the user, never by the assistant.'
+      }
     }
   }
   if ((el as HTMLInputElement).disabled) return { ok: false, label, error: `"${label}" is disabled.` }
@@ -368,9 +403,9 @@ async function run<A extends unknown[], R>(tabId: number, func: (...args: A) => 
   return result.result as R
 }
 
-export const snapshotPage = (tabId: number): Promise<PageSnapshot> => run(tabId, snapshotInPage, [12_000, 150])
+export const snapshotPage = (tabId: number): Promise<PageSnapshot> => run(tabId, snapshotInPage, [12_000, 150, SENSITIVE_FIELD_SOURCE])
 export const fillField = (tabId: number, ref: string, value: string): Promise<FillResult> =>
-  run(tabId, fillInPage, [ref, value])
+  run(tabId, fillInPage, [ref, value, SENSITIVE_FIELD_SOURCE])
 export const inspectClick = (tabId: number, ref: string): Promise<ClickInfo> => run(tabId, inspectClickInPage, [ref])
 export const uploadFile = (tabId: number, ref: string, file: { name: string; mimeType: string; data: string }): Promise<FillResult> =>
   run(tabId, uploadInPage, [ref, file.name, file.mimeType, file.data])

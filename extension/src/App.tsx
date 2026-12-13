@@ -17,6 +17,7 @@ import GeminiSetup from './GeminiSetup'
 import { APPROVAL_PREFIX, clearApprovalNotification, notify, plainText, playSound, type AlertKind } from './alerts'
 import { activeModel, listOllamaModels, PROVIDER_LABELS, withProviderModel } from './providers'
 import { providerChain, streamChat, type RateLimitHooks } from './llm'
+import { countFindings, describeFindings, mergeFindings, type Findings } from './privacy'
 import { effectivePrefs, planRun, type RunPlan } from './modelRouting'
 import { EffortNotice, ModelPicker, TraceDetails } from './ModelPicker'
 import { recordCall, recordUsage } from '../../shared/modelCatalog'
@@ -131,8 +132,9 @@ export default function App(): JSX.Element {
   const [attachPage, setAttachPage] = useState(false)
   const [activeTab, setActiveTab] = useState<TabTarget | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  // "Scrape content": idle → working → done (a short confirmation), with what was copied.
-  const [scrape, setScrape] = useState<{ state: 'idle' | 'working' | 'done'; info?: string }>({ state: 'idle' })
+  // "Scrape content": idle → working → done (a short confirmation), with what was copied, and a
+  // warning when the copy holds sensitive data.
+  const [scrape, setScrape] = useState<{ state: 'idle' | 'working' | 'done'; info?: string; warn?: boolean }>({ state: 'idle' })
   const scrapeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [streaming, setStreaming] = useState(false)
 
@@ -257,7 +259,8 @@ export default function App(): JSX.Element {
     else enablePageAttach()
   }
 
-  // Copies the whole active tab — its text, links and structure, as Markdown — to the clipboard.
+  // Copies the active tab's main text and its key links, as Markdown, to the clipboard. Only to the
+  // clipboard: a scrape is never sent to the AI.
   const scrapePage = (): void => {
     if (scrape.state === 'working') return
     if (scrapeTimerRef.current) clearTimeout(scrapeTimerRef.current)
@@ -274,11 +277,16 @@ export default function App(): JSX.Element {
         await copyToClipboard(result.markdown)
         setNotice(null)
         const frames = result.frames > 1 ? ` (+${result.frames - 1} embedded frame${result.frames === 2 ? '' : 's'})` : ''
+        const links = result.links > 0 ? ` and ${result.links} key link${result.links === 1 ? '' : 's'}` : ''
+        const warn = countFindings(result.sensitive) > 0
         setScrape({
           state: 'done',
-          info: `Copied “${result.title}”${frames} — ${result.chars.toLocaleString()} characters and ${result.links.toLocaleString()} link${result.links === 1 ? '' : 's'}.`
+          warn,
+          info:
+            `Copied “${result.title}”${frames} — ${result.chars.toLocaleString()} characters${links}.` +
+            (warn ? ` Heads-up: it includes ${describeFindings(result.sensitive)}. It went only to your clipboard, not to the AI — take care where you paste it.` : '')
         })
-        scrapeTimerRef.current = setTimeout(() => setScrape({ state: 'idle' }), 5000)
+        scrapeTimerRef.current = setTimeout(() => setScrape({ state: 'idle' }), warn ? 10_000 : 5000)
       } catch (err) {
         setScrape({ state: 'idle' })
         setNotice(`Couldn't scrape this page. ${err instanceof Error ? err.message : String(err)}`)
@@ -480,8 +488,15 @@ export default function App(): JSX.Element {
             : c
         )
       }
-      // Which backups ended up answering (when the main provider was at its limit), for the note under the reply.
+      // Which backups ended up answering (when the main provider was at its limit), and what the
+      // privacy filter kept out of the requests, for the note under the reply.
       const backups = new Set<string>()
+      let backupNote = ''
+      let privacyNote = ''
+      const withheld: Findings = {}
+      const updateNote = (): void => {
+        note = [privacyNote, backupNote].filter(Boolean).join(' ') || undefined
+      }
       const rateLimit: RateLimitHooks = {
         onWait: (seconds, reason) => {
           setWaitReason(reason)
@@ -492,10 +507,16 @@ export default function App(): JSX.Element {
           const planned = plan?.settings ?? settings
           if (provider === planned.provider && model === activeModel(planned)) return
           backups.add(provider === planned.provider ? model : `${PROVIDER_LABELS[provider]} (${model})`)
-          note = `Answered by ${[...backups].join(', ')} — ${activeModel(planned)} was busy or at its free limit.`
+          backupNote = `Answered by ${[...backups].join(', ')} — ${activeModel(planned)} was busy or at its free limit.`
+          updateNote()
         },
         onUsage: (input, output) => {
           if (plan) recordUsage(plan.trace, input, output)
+        },
+        onProtect: (found) => {
+          mergeFindings(withheld, found)
+          privacyNote = `🛡️ Privacy filter: ${describeFindings(withheld)} removed before sending to the AI.`
+          updateNote()
         }
       }
       const startedAt = Date.now()
@@ -1010,8 +1031,8 @@ export default function App(): JSX.Element {
         </span>
         <button
           className={`scrape-button${scrape.state === 'done' ? ' done' : ''}`}
-          title="Scrape content — copy all the text, links and content of the page in this tab to the clipboard"
-          aria-label="Scrape content: copy this page's text and links to the clipboard"
+          title="Scrape content — copy the main text and key links of the page in this tab to your clipboard (never sent to the AI)"
+          aria-label="Scrape content: copy this page's main text and key links to the clipboard"
           disabled={scrape.state === 'working'}
           onClick={scrapePage}
         >
@@ -1192,7 +1213,7 @@ export default function App(): JSX.Element {
       )}
 
       {scrape.state === 'done' && scrape.info && (
-        <div className="scrape-toast" role="status">
+        <div className={`scrape-toast${scrape.warn ? ' warn' : ''}`} role="status">
           {scrape.info}
         </div>
       )}

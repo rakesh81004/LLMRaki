@@ -1654,3 +1654,9 @@ a.memory-text:hover {
   font-size: 12px;
   overflow-wrap: anywhere;
 }
+/* The copy holds sensitive data (card numbers, passwords…). */
+.scrape-toast.warn {
+  background: rgba(251, 191, 36, 0.08);
+  border-color: rgba(251, 191, 36, 0.4);
+  color: #fbbf24;
+}

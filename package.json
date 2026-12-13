@@ -16,6 +16,7 @@
     "build:ext": "vite build --config extension/vite.config.ts",
     "bench:models": "node scripts/bench-models.mjs",
     "test:models": "node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON shared/modelCatalog.test.mts",
+    "test:privacy": "node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON extension/test/privacy.test.mts",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json && tsc --noEmit -p extension/tsconfig.json"
   },
   "dependencies": {

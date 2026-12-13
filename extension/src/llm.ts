@@ -38,9 +38,70 @@ import {
   type FixedEffort,
   type ModelRecord
 } from '../../shared/modelCatalog'
+import { countFindings, mergeFindings, redactSensitive, type Findings } from './privacy'
 import type { ChatMessage, Provider, Settings } from './types'
 
 export type { RateLimitHooks } from './limits'
+
+// ---- Privacy filter ----
+// streamChat and callWithTools are the only ways a request reaches a provider, and both pass
+// everything through redactSensitive() first: page text, the agent's page snapshots, attached
+// files, the user's own messages and profile. Passwords, card numbers, ID numbers, keys and the
+// like go out as "[redacted: …]" markers. (Images can't be filtered and are sent as they are.)
+
+function protect(text: string, found: Findings): string {
+  const result = redactSensitive(text)
+  mergeFindings(found, result.found)
+  return result.text
+}
+
+function reportProtected(found: Findings, hooks: RateLimitHooks): void {
+  if (countFindings(found) > 0) hooks.onProtect?.(found)
+}
+
+function protectWire(wire: WireMessage[], hooks: RateLimitHooks): WireMessage[] {
+  const found: Findings = {}
+  const safe = wire.map((m) => ({ ...m, content: protect(m.content, found) }))
+  reportProtected(found, hooks)
+  return safe
+}
+
+// An agent run sends its growing list of turns at every step; each turn is filtered (and its
+// findings reported) the first time it goes out, and that copy is reused after.
+const protectedTurns = new WeakMap<Turn, Turn>()
+// Likewise the run's system prompt, which holds no page content but may hold the user's profile.
+const protectedSystems = new WeakMap<RateLimitHooks, { system: string; safe: string }>()
+
+function protectTurn(turn: Turn, found: Findings): Turn {
+  if (turn.role === 'tool') {
+    return {
+      ...turn,
+      results: turn.results.map((r) => ({ ...r, output: protect(r.output, found) })),
+      ...(turn.userNote ? { userNote: protect(turn.userNote, found) } : {})
+    }
+  }
+  // An assistant turn's Gemini parts and tool calls are replayed untouched (Gemini checks its signatures).
+  return { ...turn, text: protect(turn.text, found) }
+}
+
+function protectRun(system: string, turns: Turn[], hooks: RateLimitHooks): { system: string; turns: Turn[] } {
+  const found: Findings = {}
+  let memo = protectedSystems.get(hooks)
+  if (!memo || memo.system !== system) {
+    memo = { system, safe: protect(system, found) }
+    protectedSystems.set(hooks, memo)
+  }
+  const safeTurns = turns.map((turn) => {
+    let safe = protectedTurns.get(turn)
+    if (!safe) {
+      safe = protectTurn(turn, found)
+      protectedTurns.set(turn, safe)
+    }
+    return safe
+  })
+  reportProtected(found, hooks)
+  return { system: memo.safe, turns: safeTurns }
+}
 
 // ---- Model records and effort ----
 
@@ -519,7 +580,7 @@ export async function* streamChat(
   signal: AbortSignal,
   hooks: RateLimitHooks = {}
 ): AsyncGenerator<string> {
-  const wire = toWireMessages(messages)
+  const wire = protectWire(toWireMessages(messages), hooks)
   const stream = await runChain(settings, signal, hooks, (provider) => openStream(provider, settings, wire, signal, hooks))
   yield* stream
 }
@@ -796,7 +857,8 @@ export function callWithTools(
   signal: AbortSignal,
   hooks: RateLimitHooks = {}
 ): Promise<Extract<Turn, { role: 'assistant' }>> {
-  return runChain(settings, signal, hooks, (provider) => callOnce(provider, settings, system, turns, tools, signal, hooks))
+  const safe = protectRun(system, turns, hooks)
+  return runChain(settings, signal, hooks, (provider) => callOnce(provider, settings, safe.system, safe.turns, tools, signal, hooks))
 }
 
 export function wireToTurns(wire: WireMessage[]): Turn[] {
