@@ -42,24 +42,28 @@ test('government ID numbers', () => {
   keeps('Ref 2341 2341 2345')
 })
 
+// Made-up keys, built from pieces at run time so no key-shaped text sits in the source:
+// GitHub's secret scanning flags anything that looks like a real key, fake or not.
+const fake = (...parts: string[]): string => parts.join('')
+const OPENAI_KEY = fake('sk-', 'proj-', 'Ab12Cd34Ef56Gh78Ij90KlMnOpQr')
+const GOOGLE_KEY = fake('AI', 'za', 'SyA1234567890abcdefghijklmnopqrstuv')
+const GITHUB_TOKEN = fake('gh', 'p_', '1234567890abcdefghijklmnopqrstuvwxyz')
+const AWS_KEY_ID = fake('AK', 'IA', 'IOSFODNN7EXAMPLE')
+const NVIDIA_KEY = fake('nv', 'api-', 'AbCdEf1234567890GhIjKlMnOp')
+const JWT = fake('eyJ', 'hbGciOiJIUzI1NiJ9', '.eyJ', 'zdWIiOiIxMjM0NTY3ODkwIn0', '.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U')
+const PEM = (type: string, body: string, end = true): string =>
+  fake('-----BEGIN ', type, ' PRIVATE', ' KEY-----\n', body, end ? fake('\n-----END ', type, ' PRIVATE', ' KEY-----') : '')
+
 test('keys, tokens and private keys', () => {
-  hides('OPENAI_API_KEY=sk-proj-Ab12Cd34Ef56Gh78Ij90KlMnOpQr', 'sk-proj-Ab12Cd34Ef56Gh78Ij90KlMnOpQr', 'API key or token')
-  hides('key AIzaSyA1234567890abcdefghijklmnopqrstuv here', 'AIzaSyA1234567890abcdefghijklmnopqrstuv', 'API key or token')
-  hides('ghp_1234567890abcdefghijklmnopqrstuvwxyz', 'ghp_1234567890', 'API key or token')
-  hides('aws AKIAIOSFODNN7EXAMPLE', 'AKIAIOSFODNN7EXAMPLE', 'API key or token')
-  hides('nvapi-AbCdEf1234567890GhIjKlMnOp', 'nvapi-AbCdEf1234567890', 'API key or token')
-  hides(
-    'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
-    'eyJhbGciOiJIUzI1NiJ9',
-    'API key or token'
-  )
+  hides(`OPENAI_API_KEY=${OPENAI_KEY}`, OPENAI_KEY, 'API key or token')
+  hides(`key ${GOOGLE_KEY} here`, GOOGLE_KEY, 'API key or token')
+  hides(GITHUB_TOKEN, GITHUB_TOKEN.slice(0, 14), 'API key or token')
+  hides(`aws ${AWS_KEY_ID}`, AWS_KEY_ID, 'API key or token')
+  hides(NVIDIA_KEY, NVIDIA_KEY.slice(0, 22), 'API key or token')
+  hides(`Authorization: Bearer ${JWT}`, JWT.slice(0, 20), 'API key or token')
   hides('client_secret: "a1B2c3D4e5F6g7H8"', 'a1B2c3D4e5F6g7H8', 'API key or token')
-  hides(
-    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun\n-----END RSA PRIVATE KEY-----',
-    'MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun',
-    'private key'
-  )
-  hides('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB', 'b3BlbnNzaC1rZXkt', 'private key')
+  hides(PEM('RSA', 'MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun'), 'MIIEowIBAAKCAQEAu1SU1LfVLPHCozMxH2Mo4lgOEePzNm0tRgeLezV6ffAt0gun', 'private key')
+  hides(PEM('OPENSSH', 'b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB', false), 'b3BlbnNzaC1rZXkt', 'private key')
   keeps('The tokenizer: splits text into tokens.')
   keeps('Token: expired')
   keeps('commit e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
@@ -98,7 +102,7 @@ test('everyday text and contact details are left alone', () => {
 })
 
 test('running the filter twice changes nothing more', () => {
-  const input = 'Card 4111 1111 1111 1111, Password: hunter2, key sk-proj-Ab12Cd34Ef56Gh78Ij90KlMnOpQr, OTP: 482913'
+  const input = `Card 4111 1111 1111 1111, Password: hunter2, key ${OPENAI_KEY}, OTP: 482913`
   const once = redactSensitive(input)
   const twice = redactSensitive(once.text)
   assert.equal(twice.text, once.text)
